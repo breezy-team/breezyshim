@@ -1003,7 +1003,7 @@ impl From<Error> for PyErr {
             }
             Error::NotImplemented => pyo3::exceptions::PyNotImplementedError::new_err(()),
             Error::NoSuchRevisionInTree(rev) => {
-                Python::attach(|py| NoSuchRevisionInTree::new_err((py.None(), rev.to_string())))
+                Python::attach(|py| NoSuchRevisionInTree::new_err((py.None(), rev)))
             }
             Error::MissingNestedTree(p) => {
                 MissingNestedTree::new_err((p.to_string_lossy().to_string(),))
@@ -1035,9 +1035,11 @@ impl From<Error> for PyErr {
             Error::TransportNotPossible(e) => TransportNotPossible::new_err((e,)),
             Error::IncompatibleFormat(a, b) => IncompatibleFormat::new_err((a, b)),
             Error::NoSuchRevision(rev) => {
-                Python::attach(|py| NoSuchRevision::new_err((py.None(), rev.to_string())))
+                Python::attach(|py| NoSuchRevision::new_err((py.None(), rev)))
             }
-            Error::RevisionNotPresent(rev) => RevisionNotPresent::new_err((rev.to_string(),)),
+            Error::RevisionNotPresent(rev) => {
+                Python::attach(|py| RevisionNotPresent::new_err((rev, py.None())))
+            }
             Error::NoSuchProject(p) => NoSuchProject::new_err((p,)),
             Error::ForkingDisabled(p) => ForkingDisabled::new_err((p,)),
             Error::ProjectCreationTimeout(p, t) => ProjectCreationTimeout::new_err((p, t)),
@@ -1512,6 +1514,19 @@ fn test_error_socket_display_includes_detail() {
         Some("[Errno 2] No such file or directory: '/tmp/example.sock'".to_string()),
     );
     assert!(format!("{}", e).contains("/tmp/example.sock"));
+}
+
+#[test]
+fn test_revision_errors_roundtrip() {
+    let rev = crate::RevisionId::from(b"rev123".to_vec());
+    for e in [
+        Error::NoSuchRevision(rev.clone()),
+        Error::NoSuchRevisionInTree(rev.clone()),
+        Error::RevisionNotPresent(rev),
+    ] {
+        let expected = format!("{:?}", e);
+        assert_eq!(format!("{:?}", Error::from(PyErr::from(e))), expected);
+    }
 }
 
 #[test]
