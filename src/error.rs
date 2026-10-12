@@ -538,10 +538,16 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Convert a Python headers object (dict or HTTPMessage) to a HashMap<String, String>
+/// Render headers the way the raise sites pass them, as a list of pairs
+fn headers_to_pairs(
+    headers: Option<std::collections::HashMap<String, String>>,
+) -> Option<Vec<(String, String)>> {
+    headers.map(|h| h.into_iter().collect())
+}
+
+/// Convert a Python headers object to a HashMap<String, String>
 ///
-/// A raise site that passed nothing gives `None`, which is not the same as a
-/// response that carried no headers.
+/// The raise sites pass a list of pairs, a dict, an `HTTPMessage` or nothing.
 fn extract_headers(
     headers_obj: &Bound<PyAny>,
 ) -> Option<std::collections::HashMap<String, String>> {
@@ -554,16 +560,20 @@ fn extract_headers(
         return Some(headers);
     }
 
-    // Otherwise, try to get items() method (works for HTTPMessage and other dict-like objects)
-    let mut headers = std::collections::HashMap::new();
-    if let Ok(items) = headers_obj.call_method0("items") {
-        if let Ok(items_list) = items.extract::<Vec<(String, String)>>() {
-            for (key, value) in items_list {
-                headers.insert(key, value);
-            }
-        }
+    if let Ok(pairs) = headers_obj.extract::<Vec<(String, String)>>() {
+        return Some(pairs.into_iter().collect());
     }
-    Some(headers)
+
+    // Otherwise try items(), which works for HTTPMessage and other dict-like
+    // objects. Every raise site passes one of these shapes, so anything else
+    // is a bug.
+    match headers_obj
+        .call_method0("items")
+        .and_then(|items| items.extract::<Vec<(String, String)>>())
+    {
+        Ok(pairs) => Some(pairs.into_iter().collect()),
+        Err(e) => panic!("could not read the headers on this error: {}", e),
+    }
 }
 
 fn get_exception_msg(value: &Bound<PyAny>) -> String {
@@ -959,7 +969,7 @@ impl From<Error> for PyErr {
             }),
             Error::LineEndingError(e) => LineEndingError::new_err((e,)),
             Error::InvalidHttpResponse(status, msg, orig_error, headers) => {
-                InvalidHttpResponse::new_err((status, msg, orig_error, headers))
+                InvalidHttpResponse::new_err((status, msg, orig_error, headers_to_pairs(headers)))
             }
             Error::AlreadyControlDir(path) => {
                 AlreadyControlDirError::new_err((path.to_string_lossy().to_string(),))
@@ -1031,7 +1041,12 @@ impl From<Error> for PyErr {
                 code,
                 extra,
                 headers,
-            } => UnexpectedHttpStatus::new_err((url.to_string(), code, extra, headers)),
+            } => UnexpectedHttpStatus::new_err((
+                url.to_string(),
+                code,
+                extra,
+                headers_to_pairs(headers),
+            )),
             Error::Timeout => pyo3::exceptions::PyTimeoutError::new_err(()),
             Error::BadHttpRequest(url, reason) => {
                 BadHttpRequest::new_err((url.to_string(), reason))
@@ -1811,6 +1826,48 @@ fn test_bad_http_request() {
             assert_eq!(reason, "foo");
         }
         e => panic!("Expected BadHttpRequest error, got {:?}", e),
+    }
+}
+
+#[test]
+fn test_unexpected_http_status_with_getheaders_list() {
+    // breezy passes response.getheaders(), a list of pairs
+    Python::attach(|py| {
+        let headers = py
+            .eval(
+                c"[('Content-Type', 'application/json'), ('Server', 'nginx')]",
+                None,
+                None,
+            )
+            .unwrap();
+        let err = UnexpectedHttpStatus::new_err((
+            "http://example.com/",
+            500,
+            py.None(),
+            headers.unbind(),
+        ));
+        let error: Error = err.into();
+        match error {
+            Error::UnexpectedHttpStatus { headers, .. } => {
+                let headers = headers.expect("the raise site passed headers");
+                assert_eq!(
+                    headers.get("Content-Type"),
+                    Some(&"application/json".to_string())
+                );
+                assert_eq!(headers.get("Server"), Some(&"nginx".to_string()));
+            }
+            other => panic!("Expected UnexpectedHttpStatus, got {:?}", other),
+        }
+    });
+}
+
+#[test]
+fn test_unexpected_http_status_without_headers() {
+    let err = UnexpectedHttpStatus::new_err(("http://example.com/", 500));
+    let error: Error = err.into();
+    match error {
+        Error::UnexpectedHttpStatus { headers, .. } => assert_eq!(headers, None),
+        other => panic!("Expected UnexpectedHttpStatus, got {:?}", other),
     }
 }
 
