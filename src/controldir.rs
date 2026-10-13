@@ -234,6 +234,51 @@ pub trait ControlDir: std::fmt::Debug {
         >,
         Error,
     >;
+    /// Like `sprout`, but fetch at most `depth` revisions of history.
+    ///
+    /// # Parameters
+    ///
+    /// * `depth` - How many revisions deep to fetch (1 is only the tip), or None for all.
+    ///
+    /// The other parameters are those of `sprout`.
+    ///
+    /// # Returns
+    ///
+    /// The new control directory, or the error from Breezy: Breezy before 3.4
+    /// does not take `depth`, and formats that can not fetch with a depth
+    /// return `Error::FetchDepthUnsupported`.
+    fn sprout_with_depth(
+        &self,
+        target: url::Url,
+        source_branch: Option<&dyn PyBranch>,
+        create_tree_if_local: Option<bool>,
+        stacked: Option<bool>,
+        revision_id: Option<&crate::RevisionId>,
+        depth: Option<u32>,
+    ) -> Result<
+        Box<
+            dyn ControlDir<
+                Branch = GenericBranch,
+                Repository = GenericRepository,
+                WorkingTree = crate::workingtree::GenericWorkingTree,
+            >,
+        >,
+        Error,
+    > {
+        if depth.is_some() {
+            return Err(Error::UnsupportedOperation(
+                "sprout_with_depth".to_string(),
+                std::any::type_name::<Self>().to_string(),
+            ));
+        }
+        self.sprout(
+            target,
+            source_branch,
+            create_tree_if_local,
+            stacked,
+            revision_id,
+        )
+    }
     /// Check if this control directory has a working tree.
     ///
     /// # Returns
@@ -595,6 +640,34 @@ impl<T: PyControlDir> ControlDir for T {
         >,
         Error,
     > {
+        self.sprout_with_depth(
+            target,
+            source_branch,
+            create_tree_if_local,
+            stacked,
+            revision_id,
+            None,
+        )
+    }
+
+    fn sprout_with_depth(
+        &self,
+        target: url::Url,
+        source_branch: Option<&dyn PyBranch>,
+        create_tree_if_local: Option<bool>,
+        stacked: Option<bool>,
+        revision_id: Option<&crate::RevisionId>,
+        depth: Option<u32>,
+    ) -> Result<
+        Box<
+            dyn ControlDir<
+                Branch = GenericBranch,
+                Repository = GenericRepository,
+                WorkingTree = crate::workingtree::GenericWorkingTree,
+            >,
+        >,
+        Error,
+    > {
         Python::attach(|py| {
             let kwargs = PyDict::new(py);
             if let Some(create_tree_if_local) = create_tree_if_local {
@@ -612,6 +685,9 @@ impl<T: PyControlDir> ControlDir for T {
             }
             if let Some(revision_id) = revision_id {
                 kwargs.set_item("revision_id", revision_id.clone()).unwrap();
+            }
+            if let Some(depth) = depth {
+                kwargs.set_item("depth", depth)?;
             }
 
             let cd = self.to_object(py).call_method(
@@ -1785,5 +1861,84 @@ mod tests {
         controldir.create_repository(None).unwrap();
         controldir.create_branch(None).unwrap();
         assert_eq!(controldir.branch_names().unwrap(), vec!["".to_string()]);
+    }
+
+    // Makes a tree with three commits and returns the revision ids, oldest first.
+    fn tree_with_history(
+        path: &std::path::Path,
+        format: &str,
+    ) -> (GenericWorkingTree, Vec<crate::RevisionId>) {
+        let wt = create_standalone_workingtree(path, format).unwrap();
+        let revs = (0..3)
+            .map(|i| {
+                wt.build_commit()
+                    .message(&format!("commit {}", i))
+                    .committer("Test <test@example.com>")
+                    .allow_pointless(true)
+                    .commit()
+                    .unwrap()
+            })
+            .collect();
+        (wt, revs)
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Breezy fails to create and branch local git trees on Windows: https://github.com/breezy-team/breezy/pull/580, https://github.com/breezy-team/breezy/pull/581 and https://github.com/breezy-team/breezy/pull/582"
+    )]
+    fn test_sprout_with_depth_git() {
+        crate::init();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let (wt, revs) = tree_with_history(src.path(), "git");
+
+        let result = wt.controldir().sprout_with_depth(
+            url::Url::from_directory_path(dst.path()).unwrap(),
+            None,
+            None,
+            None,
+            None,
+            Some(1),
+        );
+
+        match result {
+            Ok(cd) => {
+                let repo = cd.open_repository().unwrap();
+                assert_eq!(repo.all_revision_ids().unwrap(), vec![revs[2].clone()]);
+                assert!(dst.path().join(".git/shallow").exists());
+            }
+            // Breezy 3.3 does not know the `depth` keyword.
+            Err(Error::Other(e))
+                if e.to_string()
+                    .contains("unexpected keyword argument 'depth'") => {}
+            Err(e) => panic!("{:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_sprout_with_depth_bzr() {
+        crate::init();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let (wt, _revs) = tree_with_history(src.path(), "2a");
+
+        let result = wt.controldir().sprout_with_depth(
+            url::Url::from_directory_path(dst.path()).unwrap(),
+            None,
+            None,
+            None,
+            None,
+            Some(1),
+        );
+
+        match result {
+            Err(Error::FetchDepthUnsupported(_)) => {}
+            // Breezy 3.3 does not know the `depth` keyword.
+            Err(Error::Other(e))
+                if e.to_string()
+                    .contains("unexpected keyword argument 'depth'") => {}
+            other => panic!("{:?}", other),
+        }
     }
 }
