@@ -234,6 +234,37 @@ pub trait ControlDir: std::fmt::Debug {
         >,
         Error,
     >;
+    /// Like `sprout`, but fetch at most `depth` revisions of history.
+    ///
+    /// # Parameters
+    ///
+    /// * `depth` - How many revisions deep to fetch (1 is only the tip), or None for all.
+    ///
+    /// The other parameters are those of `sprout`.
+    ///
+    /// # Returns
+    ///
+    /// The new control directory, or the error from Breezy: Breezy before 3.4
+    /// does not take `depth`, and formats that can not fetch with a depth
+    /// return `Error::FetchDepthUnsupported`.
+    fn sprout_with_depth(
+        &self,
+        target: url::Url,
+        source_branch: Option<&dyn PyBranch>,
+        create_tree_if_local: Option<bool>,
+        stacked: Option<bool>,
+        revision_id: Option<&crate::RevisionId>,
+        depth: Option<u32>,
+    ) -> Result<
+        Box<
+            dyn ControlDir<
+                Branch = GenericBranch,
+                Repository = GenericRepository,
+                WorkingTree = crate::workingtree::GenericWorkingTree,
+            >,
+        >,
+        Error,
+    >;
     /// Check if this control directory has a working tree.
     ///
     /// # Returns
@@ -595,6 +626,34 @@ impl<T: PyControlDir> ControlDir for T {
         >,
         Error,
     > {
+        self.sprout_with_depth(
+            target,
+            source_branch,
+            create_tree_if_local,
+            stacked,
+            revision_id,
+            None,
+        )
+    }
+
+    fn sprout_with_depth(
+        &self,
+        target: url::Url,
+        source_branch: Option<&dyn PyBranch>,
+        create_tree_if_local: Option<bool>,
+        stacked: Option<bool>,
+        revision_id: Option<&crate::RevisionId>,
+        depth: Option<u32>,
+    ) -> Result<
+        Box<
+            dyn ControlDir<
+                Branch = GenericBranch,
+                Repository = GenericRepository,
+                WorkingTree = crate::workingtree::GenericWorkingTree,
+            >,
+        >,
+        Error,
+    > {
         Python::attach(|py| {
             let kwargs = PyDict::new(py);
             if let Some(create_tree_if_local) = create_tree_if_local {
@@ -612,6 +671,9 @@ impl<T: PyControlDir> ControlDir for T {
             }
             if let Some(revision_id) = revision_id {
                 kwargs.set_item("revision_id", revision_id.clone()).unwrap();
+            }
+            if let Some(depth) = depth {
+                kwargs.set_item("depth", depth)?;
             }
 
             let cd = self.to_object(py).call_method(
@@ -1785,5 +1847,72 @@ mod tests {
         controldir.create_repository(None).unwrap();
         controldir.create_branch(None).unwrap();
         assert_eq!(controldir.branch_names().unwrap(), vec!["".to_string()]);
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Breezy fails to create and branch local git trees on Windows: https://github.com/breezy-team/breezy/pull/580, https://github.com/breezy-team/breezy/pull/581 and https://github.com/breezy-team/breezy/pull/582"
+    )]
+    fn test_sprout_with_depth_git() {
+        crate::init();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let wt = create_standalone_workingtree(src.path(), "git").unwrap();
+        let revs: Vec<_> = (0..2)
+            .map(|_| {
+                wt.build_commit()
+                    .message("commit")
+                    .committer("Test <test@example.com>")
+                    .allow_pointless(true)
+                    .commit()
+                    .unwrap()
+            })
+            .collect();
+        let (major, minor, ..): (u32, u32, u32, String, u32) = Python::attach(|py| {
+            let breezy = py.import("breezy").unwrap();
+            breezy.getattr("version_info").unwrap().extract().unwrap()
+        });
+        let target = url::Url::from_directory_path(dst.path()).unwrap();
+        match wt
+            .controldir()
+            .sprout_with_depth(target, None, None, None, None, Some(1))
+        {
+            Ok(cd) => {
+                assert!((major, minor) >= (3, 4));
+                let repo = cd.open_repository().unwrap();
+                assert_eq!(repo.all_revision_ids().unwrap(), vec![revs[1].clone()]);
+            }
+            // Breezy before 3.4 does not take `depth`.
+            Err(Error::Other(_)) => assert!((major, minor) < (3, 4)),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn test_sprout_with_depth_bzr() {
+        crate::init();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let wt = create_standalone_workingtree(src.path(), "2a").unwrap();
+        wt.build_commit()
+            .message("commit")
+            .committer("Test <test@example.com>")
+            .commit()
+            .unwrap();
+        let (major, minor, ..): (u32, u32, u32, String, u32) = Python::attach(|py| {
+            let breezy = py.import("breezy").unwrap();
+            breezy.getattr("version_info").unwrap().extract().unwrap()
+        });
+        let target = url::Url::from_directory_path(dst.path()).unwrap();
+        match wt
+            .controldir()
+            .sprout_with_depth(target, None, None, None, None, Some(1))
+        {
+            Err(Error::FetchDepthUnsupported) => assert!((major, minor) >= (3, 4)),
+            // Breezy before 3.4 does not take `depth`.
+            Err(Error::Other(_)) => assert!((major, minor) < (3, 4)),
+            other => panic!("{other:?}"),
+        }
     }
 }
