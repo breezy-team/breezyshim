@@ -152,7 +152,14 @@ versioned_exception!(
     ("breezy.errors", "InvalidHttpResponse"),
     ("dromedary.errors", "InvalidHttpResponse")
 );
+versioned_exception!(
+    FetchDepthUnsupported,
+    ("breezy.errors", "FetchDepthUnsupported")
+);
 import_exception!(breezy.errors, UnknownFormatError);
+import_exception!(breezy.branch, BindingUnsupported);
+import_exception!(breezy.errors, FetchLimitUnsupported);
+import_exception!(breezy.errors, SharedRepositoriesUnsupported);
 import_exception!(breezy.errors, NotBranchError);
 import_exception!(breezy.errors, ReadOnlyError);
 import_exception!(breezy.controldir, NoColocatedBranchSupport);
@@ -285,8 +292,14 @@ pub enum Error {
     MergeProposalExists(url::Url, Option<url::Url>),
     /// The operation is not supported.
     UnsupportedOperation(String, String),
+    /// Fetching with a depth limit is not supported.
+    FetchDepthUnsupported,
     /// A protected branch hook declined the push.
     ProtectedBranchHookDeclined(String),
+    /// Fetching with a revision limit is not supported.
+    FetchLimitUnsupported,
+    /// Shared repositories are not supported.
+    SharedRepositoriesUnsupported,
     /// No repository is present at the specified location.
     NoRepositoryPresent,
     /// Failed to acquire a lock.
@@ -454,9 +467,12 @@ impl std::fmt::Display for Error {
                 }
             }
             Self::UnsupportedOperation(a, b) => write!(f, "Unsupported operation: {} on {}", a, b),
+            Self::FetchDepthUnsupported => write!(f, "Fetch depth not supported"),
             Self::ProtectedBranchHookDeclined(e) => {
                 write!(f, "Protected branch hook declined: {}", e)
             }
+            Self::FetchLimitUnsupported => write!(f, "Fetch limit not supported"),
+            Self::SharedRepositoriesUnsupported => write!(f, "Shared repositories not supported"),
             Self::NoRepositoryPresent => write!(f, "No repository present"),
             Self::LockFailed(w) => write!(f, "Lock failed: {}", w),
             Self::FileExists(p, r) => {
@@ -678,6 +694,15 @@ impl From<PyErr> for Error {
                 } else {
                     Error::UnsupportedForge(branch.extract::<String>().unwrap().parse().unwrap())
                 }
+            } else if err.is_instance_of::<BindingUnsupported>(py) {
+                // Subclasses of UnsupportedOperation that set neither mname nor tname.
+                Error::Other(err)
+            } else if err.is_instance_of::<FetchLimitUnsupported>(py) {
+                Error::FetchLimitUnsupported
+            } else if err.is_instance_of::<SharedRepositoriesUnsupported>(py) {
+                Error::SharedRepositoriesUnsupported
+            } else if FetchDepthUnsupported::matches(&err, py) {
+                Error::FetchDepthUnsupported
             } else if err.is_instance_of::<MergeProposalExists>(py) {
                 let source_url: String = value.getattr("url").unwrap().extract().unwrap();
                 let existing_proposal = value.getattr("existing_proposal").unwrap();
@@ -985,7 +1010,16 @@ impl From<Error> for PyErr {
             Error::UnsupportedOperation(mname, tname) => {
                 UnsupportedOperation::new_err((mname, tname))
             }
+            Error::FetchDepthUnsupported => {
+                Python::attach(|py| FetchDepthUnsupported::new_err((py.None(),)))
+            }
             Error::ProtectedBranchHookDeclined(msg) => ProtectedBranchHookDeclined::new_err((msg,)),
+            Error::FetchLimitUnsupported => {
+                Python::attach(|py| FetchLimitUnsupported::new_err((py.None(),)))
+            }
+            Error::SharedRepositoriesUnsupported => {
+                Python::attach(|py| SharedRepositoriesUnsupported::new_err((py.None(),)))
+            }
             Error::NoRepositoryPresent => {
                 Python::attach(|py| NoRepositoryPresent::new_err((py.None(),)))
             }
@@ -1581,6 +1615,49 @@ fn test_error_protected_branch_hook_declined() {
     Python::attach(|py| {
         assert!(p.is_instance_of::<ProtectedBranchHookDeclined>(py), "{}", p);
     });
+}
+
+#[test]
+#[serial_test::serial]
+#[cfg_attr(
+    windows,
+    ignore = "Breezy fails to create local git branches on Windows: https://github.com/breezy-team/breezy/pull/580"
+)]
+fn test_binding_unsupported_stays_other() {
+    use crate::branch::Branch;
+    let env = crate::testing::TestEnv::new();
+    let url = Url::from_directory_path(&env.working_dir).unwrap();
+    // Git branches keep Breezy's Branch.bind, which raises BindingUnsupported.
+    let branch =
+        crate::controldir::create_branch_convenience_as_generic(&url, None, "git").unwrap();
+    match branch.bind(&branch) {
+        Err(Error::Other(e)) => {
+            Python::attach(|py| assert!(e.is_instance_of::<BindingUnsupported>(py)))
+        }
+        other => panic!("Expected Other, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_unsupported_operation_subclasses_roundtrip() {
+    let p: PyErr = Error::FetchLimitUnsupported.into();
+    assert!(matches!(Error::from(p), Error::FetchLimitUnsupported));
+    let p: PyErr = Error::SharedRepositoriesUnsupported.into();
+    assert!(matches!(
+        Error::from(p),
+        Error::SharedRepositoriesUnsupported
+    ));
+    let (major, minor, ..): (u32, u32, u32, String, u32) = Python::attach(|py| {
+        let breezy = py.import("breezy").unwrap();
+        breezy.getattr("version_info").unwrap().extract().unwrap()
+    });
+    let p: PyErr = Error::FetchDepthUnsupported.into();
+    match Error::from(p) {
+        Error::FetchDepthUnsupported => assert!((major, minor) >= (3, 4)),
+        // Breezy before 3.4 has no FetchDepthUnsupported.
+        Error::Other(_) => assert!((major, minor) < (3, 4)),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
