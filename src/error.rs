@@ -571,7 +571,15 @@ impl From<PyErr> for Error {
         pyo3::Python::attach(|py| {
             let value = err.value(py);
             if err.is_instance_of::<UnknownFormatError>(py) {
-                Error::UnknownFormat(value.getattr("format").unwrap().extract().unwrap())
+                let format = value.getattr("format").unwrap();
+                // Breezy passes the format line it read from disk as bytes
+                match format.extract::<Vec<u8>>() {
+                    Ok(format) => match String::from_utf8(format) {
+                        Ok(format) => Error::UnknownFormat(format),
+                        Err(_) => Error::Other(err),
+                    },
+                    Err(_) => Error::UnknownFormat(format.extract().unwrap()),
+                }
             } else if err.is_instance_of::<NotBranchError>(py) {
                 Error::NotBranchError(
                     value.getattr("path").unwrap().extract().unwrap(),
@@ -1065,6 +1073,33 @@ fn test_error_unknownformat() {
     // Verify that p is an instance of UnknownFormatError
     Python::attach(|py| {
         assert!(p.is_instance_of::<UnknownFormatError>(py));
+    });
+}
+
+#[test]
+fn test_unknown_format_from_python() {
+    Python::attach(|py| {
+        // Breezy passes the format line it read from disk as bytes
+        let format = pyo3::types::PyBytes::new(py, b"junk\n");
+        let err = UnknownFormatError::new_err((format.unbind(),));
+        match Error::from(err) {
+            Error::UnknownFormat(format) => assert_eq!(format, "junk\n"),
+            other => panic!("Expected UnknownFormat, got {:?}", other),
+        }
+        // Bytes that are not valid UTF-8 stay in the Python error
+        let format = pyo3::types::PyBytes::new(py, b"junk \xff\n");
+        let err = UnknownFormatError::new_err((format.unbind(),));
+        match Error::from(err) {
+            Error::Other(err) => assert_eq!(
+                err.value(py)
+                    .getattr("format")
+                    .unwrap()
+                    .extract::<Vec<u8>>()
+                    .unwrap(),
+                b"junk \xff\n"
+            ),
+            other => panic!("Expected Other, got {:?}", other),
+        }
     });
 }
 
