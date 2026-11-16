@@ -169,6 +169,18 @@ impl Merger {
         })
     }
 
+    /// Set whether the merge runs the merge hooks (`Error::NotImplemented` if Breezy lacks it).
+    pub fn set_run_hooks(&mut self, run_hooks: bool) -> Result<(), crate::error::Error> {
+        Python::attach(|py| {
+            let merger = self.0.bind(py);
+            if !merger.hasattr("run_hooks")? {
+                return Err(crate::error::Error::NotImplemented);
+            }
+            merger.setattr("run_hooks", run_hooks)?;
+            Ok(())
+        })
+    }
+
     /// Create a submerger to execute the merge.
     ///
     /// # Returns
@@ -319,5 +331,37 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(vec!["Text conflict in a".to_string()], conflicts);
         std::mem::drop(env);
+    }
+
+    #[test]
+    #[serial]
+    fn test_set_run_hooks() {
+        let _env = crate::testing::TestEnv::new();
+        let tree = create_standalone_workingtree(
+            std::path::Path::new("tree"),
+            &ControlDirFormat::default(),
+        )
+        .unwrap();
+        let revid = tree
+            .build_commit()
+            .message("empty")
+            .allow_pointless(true)
+            .commit()
+            .unwrap();
+        let _lock = tree.lock_write().unwrap();
+        let Ok(mut merger) =
+            Merger::from_revision_ids(&tree, &tree.branch(), &revid, &tree.branch())
+        else {
+            panic!("merger");
+        };
+        match merger.set_run_hooks(false) {
+            Ok(()) => Python::attach(|py| {
+                let run_hooks = merger.0.bind(py).getattr("run_hooks").unwrap();
+                assert!(!run_hooks.extract::<bool>().unwrap());
+            }),
+            // Older versions of Breezy lack Merger.run_hooks.
+            Err(crate::error::Error::NotImplemented) => {}
+            Err(e) => panic!("{e}"),
+        }
     }
 }
