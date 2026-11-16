@@ -12,6 +12,7 @@ use pyo3::types::PyDict;
 import_exception!(breezy.errors, UnrelatedBranches);
 
 /// Errors that can occur during merge operations.
+#[derive(Debug)]
 pub enum Error {
     /// Error indicating that the branches being merged are unrelated.
     ///
@@ -169,6 +170,18 @@ impl Merger {
         })
     }
 
+    /// Set whether the merge runs the merge hooks (`Error::NotImplemented` if Breezy lacks it).
+    pub fn set_run_hooks(&mut self, run_hooks: bool) -> Result<(), crate::error::Error> {
+        Python::attach(|py| {
+            let merger = self.0.bind(py);
+            if !merger.hasattr("run_hooks")? {
+                return Err(crate::error::Error::NotImplemented);
+            }
+            merger.setattr("run_hooks", run_hooks)?;
+            Ok(())
+        })
+    }
+
     /// Create a submerger to execute the merge.
     ///
     /// # Returns
@@ -319,5 +332,40 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(vec!["Text conflict in a".to_string()], conflicts);
         std::mem::drop(env);
+    }
+
+    #[test]
+    #[serial]
+    fn test_set_run_hooks() {
+        let _env = crate::testing::TestEnv::new();
+        let tree = create_standalone_workingtree(
+            std::path::Path::new("tree"),
+            &ControlDirFormat::default(),
+        )
+        .unwrap();
+        let revid = tree
+            .build_commit()
+            .message("empty")
+            .allow_pointless(true)
+            .commit()
+            .unwrap();
+        let lock = tree.lock_write().unwrap();
+        let mut merger = Merger::from_revision_ids(&tree, &tree.branch(), &revid, &tree.branch())
+            .expect("merger");
+        let (major, minor, ..): (u32, u32, u32, String, u32) = Python::attach(|py| {
+            let breezy = py.import("breezy").unwrap();
+            breezy.getattr("version_info").unwrap().extract().unwrap()
+        });
+        match merger.set_run_hooks(false) {
+            Ok(()) => Python::attach(|py| {
+                assert!((major, minor) >= (3, 4));
+                let run_hooks = merger.0.bind(py).getattr("run_hooks").unwrap();
+                assert!(!run_hooks.extract::<bool>().unwrap());
+            }),
+            // Breezy before 3.4 lacks Merger.run_hooks.
+            Err(crate::error::Error::NotImplemented) => assert!((major, minor) < (3, 4)),
+            Err(e) => panic!("{e}"),
+        }
+        std::mem::drop(lock);
     }
 }
