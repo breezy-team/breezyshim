@@ -60,6 +60,12 @@ impl HookDict {
         })
     }
 
+    #[deprecated]
+    /// Deprecated alias for hook()
+    pub fn add(&self, name: &str, func: Hook) -> Result<(), crate::error::Error> {
+        self.hook(name, func)
+    }
+
     /// Get all hook functions registered for a given name.
     ///
     /// # Arguments
