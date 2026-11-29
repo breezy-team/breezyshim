@@ -1674,14 +1674,11 @@ mod tests {
     #[test]
     fn test_open_containing_from_transport() {
         crate::init();
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let transport = crate::transport::get_transport(
-            &url::Url::from_directory_path(tmp_dir.path()).unwrap(),
-            None,
-        )
-        .unwrap();
+        // Keep the ancestor search within an empty, isolated transport.
+        let transport =
+            crate::transport::get_transport(&url::Url::parse("memory:///").unwrap(), None).unwrap();
         let e = open_containing_from_transport(&transport, None).unwrap_err();
-        assert!(matches!(e, Error::NotBranchError(..)),);
+        assert!(matches!(e, Error::NotBranchError(..)));
     }
 
     #[test]
