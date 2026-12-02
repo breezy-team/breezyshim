@@ -562,6 +562,17 @@ fn extract_headers(headers_obj: &Bound<PyAny>) -> std::collections::HashMap<Stri
     headers
 }
 
+// The bare detail is in `reason`, or only in `extra` on breezy 3.3 and older dromedary
+fn path_error_reason(value: &Bound<PyAny>) -> Option<String> {
+    match value.getattr("reason") {
+        Ok(reason) => reason.extract().unwrap(),
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(value.py()) => {
+            value.getattr("extra").unwrap().extract().unwrap()
+        }
+        Err(e) => panic!("cannot read the reason of {}: {}", value, e),
+    }
+}
+
 fn get_exception_msg(value: &Bound<PyAny>) -> String {
     value
         .getattr("msg")
@@ -593,12 +604,12 @@ impl From<PyErr> for Error {
             } else if PermissionDenied::matches(&err, py) {
                 Error::PermissionDenied(
                     value.getattr("path").unwrap().extract().unwrap(),
-                    value.getattr("extra").unwrap().extract().unwrap(),
+                    path_error_reason(value),
                 )
             } else if UnsupportedProtocol::matches(&err, py) {
                 Error::UnsupportedProtocol(
                     value.getattr("path").unwrap().extract().unwrap(),
-                    value.getattr("extra").unwrap().extract().unwrap(),
+                    path_error_reason(value),
                 )
             } else if UnusableRedirect::matches(&err, py) {
                 Error::UnusableRedirect(
@@ -609,7 +620,7 @@ impl From<PyErr> for Error {
             } else if err.is_instance_of::<InvalidURL>(py) {
                 Error::InvalidURL(
                     value.getattr("path").unwrap().extract().unwrap(),
-                    value.getattr("extra").unwrap().extract().unwrap(),
+                    path_error_reason(value),
                 )
             } else if err.is_instance_of::<pyo3::exceptions::PyConnectionError>(py) {
                 Error::ConnectionError(err.to_string())
@@ -717,7 +728,7 @@ impl From<PyErr> for Error {
                     std::path::PathBuf::from(
                         value.getattr("path").unwrap().extract::<String>().unwrap(),
                     ),
-                    value.getattr("extra").unwrap().extract().unwrap(),
+                    path_error_reason(value),
                 )
             } else if err.is_instance_of::<LockContention>(py) {
                 Error::LockContention(
@@ -1154,14 +1165,36 @@ fn test_error_unsupportedprotocol_from_python() {
             .call_method1("get_transport", ("nosuch://x/y",))
             .unwrap_err();
         assert!(UnsupportedProtocol::matches(&err, py), "{}", err);
+        // Only newer dromedary sets `reason`
+        let has_reason = err.value(py).hasattr("reason").unwrap();
 
         let error: Error = err.into();
         match error {
             Error::UnsupportedProtocol(url, extra) => {
                 assert_eq!(url, "nosuch://x/y");
-                assert_eq!(extra.as_deref(), Some(""));
+                assert_eq!(extra.as_deref(), if has_reason { None } else { Some("") });
             }
             _ => panic!("Expected UnsupportedProtocol, got {:?}", error),
+        }
+    });
+}
+
+#[test]
+fn test_error_permissiondenied_from_python() {
+    Python::attach(|py| {
+        let err = PermissionDenied::new_err(("foo", "bar"));
+        let expected = if err.value(py).hasattr("reason").unwrap() {
+            Some("bar")
+        } else {
+            Some(": bar")
+        };
+
+        match Error::from(err) {
+            Error::PermissionDenied(path, reason) => {
+                assert_eq!(path, std::path::PathBuf::from("foo"));
+                assert_eq!(reason.as_deref(), expected);
+            }
+            e => panic!("Expected PermissionDenied, got {:?}", e),
         }
     });
 }
@@ -2000,5 +2033,18 @@ fn test_redirect_requested() {
     // Verify that p is an instance of RedirectRequested
     Python::attach(|py| {
         assert!(RedirectRequested::matches(&p, py), "{}", p);
+    });
+}
+
+#[test]
+fn test_path_error_reason_with_and_without_reason() {
+    Python::attach(|py| {
+        let err = PermissionDenied::new_err(("foo", "bar"));
+        let value = err.value(py);
+        value.setattr("reason", "bar").unwrap();
+        value.setattr("extra", ": bar").unwrap();
+        assert_eq!(path_error_reason(value).as_deref(), Some("bar"));
+        value.delattr("reason").unwrap();
+        assert_eq!(path_error_reason(value).as_deref(), Some(": bar"));
     });
 }
