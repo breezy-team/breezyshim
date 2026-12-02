@@ -507,7 +507,12 @@ impl std::fmt::Display for Error {
             Self::NoSuchProject(p) => write!(f, "No such project: {}", p),
             Self::ForkingDisabled(p) => write!(f, "Forking disabled: {}", p),
             Self::ProjectCreationTimeout(p, t) => {
-                write!(f, "Project creation timeout: {} after {} seconds", p, t)
+                write!(
+                    f,
+                    "Project creation timeout: {} after {} seconds",
+                    p,
+                    t.num_seconds()
+                )
             }
             Self::GitLabConflict(p) => write!(f, "GitLab conflict: {}", p),
             Self::HeadChanged(expected, Some(actual)) => {
@@ -1892,6 +1897,30 @@ fn test_project_creation_timeout() {
     Python::attach(|py| {
         assert!(p.is_instance_of::<ProjectCreationTimeout>(py), "{}", p);
     });
+}
+
+#[test]
+fn test_project_creation_timeout_from_python() {
+    Python::attach(|py| {
+        let timeout = chrono::Duration::seconds(50).into_pyobject(py).unwrap();
+        let err = ProjectCreationTimeout::new_err(("myproject", timeout.unbind()));
+        match Error::from(err) {
+            Error::ProjectCreationTimeout(project, timeout) => {
+                assert_eq!(project, "myproject");
+                assert_eq!(timeout, chrono::Duration::seconds(50));
+            }
+            other => panic!("Expected ProjectCreationTimeout, got {:?}", other),
+        }
+    });
+}
+
+#[test]
+fn test_project_creation_timeout_display() {
+    let e = Error::ProjectCreationTimeout("myproject".to_string(), chrono::Duration::seconds(50));
+    assert_eq!(
+        e.to_string(),
+        "Project creation timeout: myproject after 50 seconds"
+    );
 }
 
 #[test]
