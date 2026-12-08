@@ -1215,9 +1215,9 @@ dependencies = [
 
 [[package]]
 name = "launchpadlib"
-version = "0.5.8"
+version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36f564da4e22ad3eca8214e4f22611de251d0fa335a09514057598547f8e1552"
+checksum = "4da1b4f5aac9ce33151c78f07b5968405911161a40d3060c6a23dac42a07b2f3"
 dependencies = [
  "chrono",
  "debversion",
