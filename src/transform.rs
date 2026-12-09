@@ -151,13 +151,19 @@ impl From<Py<PyAny>> for TreeTransform {
     }
 }
 
-impl<'py> IntoPyObject<'py> for TreeTransform {
+impl Drop for TreeTransform {
+    fn drop(&mut self) {
+        self.finalize().unwrap();
+    }
+}
+
+impl<'py> IntoPyObject<'py> for &TreeTransform {
     type Target = PyAny;
     type Output = Bound<'py, Self::Target>;
     type Error = std::convert::Infallible;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        Ok(self.0.into_bound(py))
+        Ok(self.0.clone_ref(py).into_bound(py))
     }
 }
 
