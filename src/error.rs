@@ -147,10 +147,23 @@ versioned_exception!(
     ("dromedary.errors", "FileExists")
 );
 versioned_exception!(HeadChanged, ("breezy.forge", "HeadChanged"));
+versioned_exception!(BindingUnsupported, ("breezy.branch", "BindingUnsupported"));
+versioned_exception!(
+    FetchLimitUnsupported,
+    ("breezy.errors", "FetchLimitUnsupported")
+);
+versioned_exception!(
+    SharedRepositoriesUnsupported,
+    ("breezy.errors", "SharedRepositoriesUnsupported")
+);
 versioned_exception!(
     InvalidHttpResponse,
     ("breezy.errors", "InvalidHttpResponse"),
     ("dromedary.errors", "InvalidHttpResponse")
+);
+versioned_exception!(
+    FetchDepthUnsupported,
+    ("breezy.errors", "FetchDepthUnsupported")
 );
 import_exception!(breezy.errors, UnknownFormatError);
 import_exception!(breezy.errors, NotBranchError);
@@ -285,8 +298,16 @@ pub enum Error {
     MergeProposalExists(url::Url, Option<url::Url>),
     /// The operation is not supported.
     UnsupportedOperation(String, String),
+    /// Fetching with a depth limit is not supported by the named type.
+    FetchDepthUnsupported(String),
     /// A protected branch hook declined the push.
     ProtectedBranchHookDeclined(String),
+    /// The branch at this URL does not support binding.
+    BindingUnsupported(url::Url),
+    /// Fetching with a revision limit is not supported by the named type.
+    FetchLimitUnsupported(String),
+    /// Shared repositories are not supported by the named type.
+    SharedRepositoriesUnsupported(String),
     /// No repository is present at the specified location.
     NoRepositoryPresent,
     /// Failed to acquire a lock.
@@ -454,8 +475,16 @@ impl std::fmt::Display for Error {
                 }
             }
             Self::UnsupportedOperation(a, b) => write!(f, "Unsupported operation: {} on {}", a, b),
+            Self::FetchDepthUnsupported(t) => write!(f, "Fetch depth not supported by {}", t),
             Self::ProtectedBranchHookDeclined(e) => {
                 write!(f, "Protected branch hook declined: {}", e)
+            }
+            Self::BindingUnsupported(url) => {
+                write!(f, "Binding not supported by branch at {}", url)
+            }
+            Self::FetchLimitUnsupported(t) => write!(f, "Fetch limit not supported by {}", t),
+            Self::SharedRepositoriesUnsupported(t) => {
+                write!(f, "Shared repositories not supported by {}", t)
             }
             Self::NoRepositoryPresent => write!(f, "No repository present"),
             Self::LockFailed(w) => write!(f, "Lock failed: {}", w),
@@ -560,6 +589,13 @@ fn extract_headers(headers_obj: &Bound<PyAny>) -> std::collections::HashMap<Stri
         }
     }
     headers
+}
+
+/// The attribute as a string, or the name of its type when it is not a string.
+fn get_type_name_attr(value: &Bound<PyAny>, attr: &str) -> PyResult<String> {
+    let obj = value.getattr(attr)?;
+    obj.extract::<String>()
+        .or_else(|_| Ok(obj.get_type().name()?.to_string()))
 }
 
 fn get_exception_msg(value: &Bound<PyAny>) -> String {
@@ -683,6 +719,14 @@ impl From<PyErr> for Error {
                 } else {
                     Error::UnsupportedForge(branch.extract::<String>().unwrap().parse().unwrap())
                 }
+            } else if BindingUnsupported::matches(&err, py) {
+                // Subclasses of UnsupportedOperation that set neither mname nor tname.
+                let url: String = value.getattr("url").unwrap().extract().unwrap();
+                Error::BindingUnsupported(url.parse().unwrap())
+            } else if FetchLimitUnsupported::matches(&err, py) {
+                Error::FetchLimitUnsupported(get_type_name_attr(value, "interbranch").unwrap())
+            } else if SharedRepositoriesUnsupported::matches(&err, py) {
+                Error::SharedRepositoriesUnsupported(get_type_name_attr(value, "format").unwrap())
             } else if err.is_instance_of::<MergeProposalExists>(py) {
                 let source_url: String = value.getattr("url").unwrap().extract().unwrap();
                 let existing_proposal = value.getattr("existing_proposal").unwrap();
@@ -695,6 +739,9 @@ impl From<PyErr> for Error {
                     source_url.parse().unwrap(),
                     target_url.map(|u| u.parse().unwrap()),
                 )
+            } else if FetchDepthUnsupported::matches(&err, py) {
+                // A subclass of UnsupportedOperation that sets neither mname nor tname.
+                Error::FetchDepthUnsupported(get_type_name_attr(value, "interbranch").unwrap())
             } else if err.is_instance_of::<UnsupportedOperation>(py) {
                 Error::UnsupportedOperation(
                     value.getattr("mname").unwrap().extract().unwrap(),
@@ -987,10 +1034,35 @@ impl From<Error> for PyErr {
             Error::MergeProposalExists(source, _target) => {
                 Python::attach(|py| MergeProposalExists::new_err((source.to_string(), py.None())))
             }
-            Error::UnsupportedOperation(mname, tname) => {
-                UnsupportedOperation::new_err((mname, tname))
-            }
+            Error::UnsupportedOperation(mname, tname) => Python::attach(|py| {
+                // __init__ takes a method and an object, so set the two names on a bare instance
+                let cls = UnsupportedOperation::type_object(py);
+                let inst = match cls.call_method1(intern!(py, "__new__"), (&cls,)) {
+                    Ok(inst) => inst,
+                    Err(e) => return e,
+                };
+                for (attr, value) in [("mname", mname), ("tname", tname)] {
+                    if let Err(e) = inst.setattr(attr, value) {
+                        log::warn!("could not set {} on {}: {}", attr, cls, e);
+                    }
+                }
+                PyErr::from_value(inst)
+            }),
+            Error::FetchDepthUnsupported(t) => FetchDepthUnsupported::new_err((t,)),
             Error::ProtectedBranchHookDeclined(msg) => ProtectedBranchHookDeclined::new_err((msg,)),
+            Error::BindingUnsupported(url) => Python::attach(|py| {
+                // BindingUnsupported reads user_url from the branch it is given.
+                let kwargs = pyo3::types::PyDict::new(py);
+                kwargs.set_item("user_url", url.to_string())?;
+                let branch = py
+                    .import("types")?
+                    .getattr("SimpleNamespace")?
+                    .call((), Some(&kwargs))?;
+                Ok::<_, PyErr>(BindingUnsupported::new_err((branch.unbind(),)))
+            })
+            .unwrap_or_else(|e| e),
+            Error::FetchLimitUnsupported(t) => FetchLimitUnsupported::new_err((t,)),
+            Error::SharedRepositoriesUnsupported(t) => SharedRepositoriesUnsupported::new_err((t,)),
             Error::NoRepositoryPresent => {
                 Python::attach(|py| NoRepositoryPresent::new_err((py.None(),)))
             }
@@ -1003,7 +1075,7 @@ impl From<Error> for PyErr {
             }
             Error::NotImplemented => pyo3::exceptions::PyNotImplementedError::new_err(()),
             Error::NoSuchRevisionInTree(rev) => {
-                Python::attach(|py| NoSuchRevisionInTree::new_err((py.None(), rev.to_string())))
+                Python::attach(|py| NoSuchRevisionInTree::new_err((py.None(), rev)))
             }
             Error::MissingNestedTree(p) => {
                 MissingNestedTree::new_err((p.to_string_lossy().to_string(),))
@@ -1035,9 +1107,11 @@ impl From<Error> for PyErr {
             Error::TransportNotPossible(e) => TransportNotPossible::new_err((e,)),
             Error::IncompatibleFormat(a, b) => IncompatibleFormat::new_err((a, b)),
             Error::NoSuchRevision(rev) => {
-                Python::attach(|py| NoSuchRevision::new_err((py.None(), rev.to_string())))
+                Python::attach(|py| NoSuchRevision::new_err((py.None(), rev)))
             }
-            Error::RevisionNotPresent(rev) => RevisionNotPresent::new_err((rev.to_string(),)),
+            Error::RevisionNotPresent(rev) => {
+                Python::attach(|py| RevisionNotPresent::new_err((rev, py.None())))
+            }
             Error::NoSuchProject(p) => NoSuchProject::new_err((p,)),
             Error::ForkingDisabled(p) => ForkingDisabled::new_err((p,)),
             Error::ProjectCreationTimeout(p, t) => ProjectCreationTimeout::new_err((p, t)),
@@ -1515,6 +1589,63 @@ fn test_error_socket_display_includes_detail() {
 }
 
 #[test]
+fn test_unsupported_operation_roundtrip() {
+    let e = Error::UnsupportedOperation("iter_changes".to_string(), "GitTree".to_string());
+    let p: PyErr = e.into();
+    Python::attach(|py| {
+        assert!(p.is_instance_of::<UnsupportedOperation>(py), "{}", p);
+        assert_eq!(
+            p.value(py).str().unwrap().to_string(),
+            "The method iter_changes is not supported on objects of type GitTree."
+        );
+    });
+    match Error::from(p) {
+        Error::UnsupportedOperation(mname, tname) => {
+            assert_eq!(mname, "iter_changes");
+            assert_eq!(tname, "GitTree");
+        }
+        other => panic!("Expected UnsupportedOperation, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_revision_not_present_roundtrip() {
+    let e = Error::RevisionNotPresent(crate::RevisionId::from(b"rev123".to_vec()));
+    let p: PyErr = e.into();
+    Python::attach(|py| {
+        assert!(RevisionNotPresent::matches(&p, py), "{}", p);
+        assert_eq!(
+            p.value(py).str().unwrap().to_string(),
+            "Revision {b'rev123'} not present in \"None\"."
+        );
+    });
+    match Error::from(p) {
+        Error::RevisionNotPresent(rev) => assert_eq!(rev.to_string(), "rev123"),
+        other => panic!("Expected RevisionNotPresent, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_no_such_revision_roundtrip() {
+    let e = Error::NoSuchRevision(crate::RevisionId::from(b"rev123".to_vec()));
+    let p: PyErr = e.into();
+    match Error::from(p) {
+        Error::NoSuchRevision(rev) => assert_eq!(rev.to_string(), "rev123"),
+        other => panic!("Expected NoSuchRevision, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_no_such_revision_in_tree_roundtrip() {
+    let e = Error::NoSuchRevisionInTree(crate::RevisionId::from(b"rev123".to_vec()));
+    let p: PyErr = e.into();
+    match Error::from(p) {
+        Error::NoSuchRevisionInTree(rev) => assert_eq!(rev.to_string(), "rev123"),
+        other => panic!("Expected NoSuchRevisionInTree, got {:?}", other),
+    }
+}
+
+#[test]
 fn test_error_other() {
     let e = Error::Other(PyErr::new::<UnknownFormatError, _>((("foo",),)));
     let p: PyErr = e.into();
@@ -1568,7 +1699,6 @@ fn test_error_merge_proposal_exists() {
 }
 
 #[test]
-#[ignore] // UnsupportedOperation takes two arguments, which is not implemented
 fn test_error_unsupported_operation() {
     let e = Error::UnsupportedOperation("foo".to_string(), "bar".to_string());
     let p: PyErr = e.into();
@@ -1585,6 +1715,48 @@ fn test_error_protected_branch_hook_declined() {
     // Verify that p is an instance of ProtectedBranchHookDeclined
     Python::attach(|py| {
         assert!(p.is_instance_of::<ProtectedBranchHookDeclined>(py), "{}", p);
+    });
+}
+
+#[test]
+fn test_binding_unsupported_roundtrip() {
+    let url: Url = "file:///probe/".parse().unwrap();
+    let p: PyErr = Error::BindingUnsupported(url.clone()).into();
+    Python::attach(|py| {
+        assert!(BindingUnsupported::matches(&p, py), "{}", p);
+        assert!(p.is_instance_of::<UnsupportedOperation>(py), "{}", p);
+    });
+    match Error::from(p) {
+        Error::BindingUnsupported(u) => assert_eq!(u, url),
+        other => panic!("Expected BindingUnsupported, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_fetch_limit_unsupported_from_python() {
+    Python::attach(|py| {
+        let interbranch = py
+            .eval(c"type('InterProbe', (), {})()", None, None)
+            .unwrap();
+        let err = FetchLimitUnsupported::new_err((interbranch.unbind(),));
+        match Error::from(err) {
+            Error::FetchLimitUnsupported(tname) => assert_eq!(tname, "InterProbe"),
+            other => panic!("Expected FetchLimitUnsupported, got {:?}", other),
+        }
+    });
+}
+
+#[test]
+fn test_shared_repositories_unsupported_from_python() {
+    Python::attach(|py| {
+        let format = py
+            .eval(c"type('FormatProbe', (), {})()", None, None)
+            .unwrap();
+        let err = SharedRepositoriesUnsupported::new_err((format.unbind(),));
+        match Error::from(err) {
+            Error::SharedRepositoriesUnsupported(tname) => assert_eq!(tname, "FormatProbe"),
+            other => panic!("Expected SharedRepositoriesUnsupported, got {:?}", other),
+        }
     });
 }
 
@@ -2000,5 +2172,24 @@ fn test_redirect_requested() {
     // Verify that p is an instance of RedirectRequested
     Python::attach(|py| {
         assert!(RedirectRequested::matches(&p, py), "{}", p);
+    });
+}
+
+#[test]
+fn test_fetch_depth_unsupported_from_python() {
+    Python::attach(|py| {
+        // Breezy 3.3 has no FetchDepthUnsupported.
+        let errors = py.import("breezy.errors").unwrap();
+        let Ok(cls) = errors.getattr("FetchDepthUnsupported") else {
+            return;
+        };
+        let interbranch = py
+            .eval(c"type('InterProbe', (), {})()", None, None)
+            .unwrap();
+        let err = PyErr::from_value(cls.call1((interbranch,)).unwrap());
+        match Error::from(err) {
+            Error::FetchDepthUnsupported(tname) => assert_eq!(tname, "InterProbe"),
+            other => panic!("Expected FetchDepthUnsupported, got {:?}", other),
+        }
     });
 }
