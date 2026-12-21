@@ -184,7 +184,9 @@ pub fn get_transport_with_purpose(
             .map(|t| possible_transports_to_py(py, t))
             .transpose()?;
         kwargs.set_item("possible_transports", list.as_ref())?;
-        kwargs.set_item("purpose", purpose.map(|p| p.as_str()))?;
+        if let Some(purpose) = purpose {
+            kwargs.set_item("purpose", purpose.as_str())?;
+        }
         let o = urlutils.call_method("get_transport", (url.to_string(),), Some(&kwargs));
         if let (Some(list), Some(possible_transports)) = (list.as_ref(), possible_transports) {
             possible_transports_from_py(list, possible_transports);
