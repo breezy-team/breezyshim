@@ -681,7 +681,15 @@ impl From<PyErr> for Error {
                 if let Ok(url) = branch.getattr("user_url") {
                     Error::UnsupportedForge(url.extract::<String>().unwrap().parse().unwrap())
                 } else {
-                    Error::UnsupportedForge(branch.extract::<String>().unwrap().parse().unwrap())
+                    let location = branch.extract::<String>().unwrap();
+                    // Breezy passes a bare hostname when looking up a forge by hostname.
+                    let url = match location.parse() {
+                        Err(url::ParseError::RelativeUrlWithoutBase) => {
+                            format!("https://{}/", location).parse()
+                        }
+                        result => result,
+                    };
+                    Error::UnsupportedForge(url.unwrap())
                 }
             } else if err.is_instance_of::<MergeProposalExists>(py) {
                 let source_url: String = value.getattr("url").unwrap().extract().unwrap();
@@ -1532,6 +1540,15 @@ fn test_error_forge_login_required() {
     Python::attach(|py| {
         assert!(p.is_instance_of::<ForgeLoginRequired>(py));
     });
+}
+
+#[test]
+fn test_unsupported_forge_from_hostname() {
+    let e = Python::attach(|_py| Error::from(UnsupportedForge::new_err(("example.com",))));
+    match e {
+        Error::UnsupportedForge(url) => assert_eq!(url.as_str(), "https://example.com/"),
+        e => panic!("unexpected error: {:?}", e),
+    }
 }
 
 #[test]
