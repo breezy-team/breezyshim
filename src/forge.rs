@@ -1111,7 +1111,6 @@ impl<'a, 'py> FromPyObject<'a, 'py> for DiffRefs {
     }
 }
 
-
 /// A comment on a line of a merge proposal's diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineComment {
