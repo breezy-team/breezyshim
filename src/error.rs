@@ -843,9 +843,11 @@ impl From<PyErr> for Error {
             } else if err.is_instance_of::<ForkingDisabled>(py) {
                 Error::ForkingDisabled(value.getattr("project").unwrap().extract().unwrap())
             } else if err.is_instance_of::<ProjectCreationTimeout>(py) {
+                // breezy reports the timeout as a number of seconds.
+                let seconds: f64 = value.getattr("timeout").unwrap().extract().unwrap();
                 Error::ProjectCreationTimeout(
                     value.getattr("project").unwrap().extract().unwrap(),
-                    value.getattr("timeout").unwrap().extract().unwrap(),
+                    chrono::Duration::milliseconds((seconds * 1000.0) as i64),
                 )
             } else if err.is_instance_of::<GitLabConflict>(py) {
                 Error::GitLabConflict(value.getattr("reason").unwrap().extract().unwrap())
@@ -1048,7 +1050,9 @@ impl From<Error> for PyErr {
             Error::RevisionNotPresent(rev) => RevisionNotPresent::new_err((rev.to_string(),)),
             Error::NoSuchProject(p) => NoSuchProject::new_err((p,)),
             Error::ForkingDisabled(p) => ForkingDisabled::new_err((p,)),
-            Error::ProjectCreationTimeout(p, t) => ProjectCreationTimeout::new_err((p, t)),
+            Error::ProjectCreationTimeout(p, t) => {
+                ProjectCreationTimeout::new_err((p, t.num_seconds()))
+            }
             Error::GitLabConflict(p) => GitLabConflict::new_err((p,)),
             Error::HeadChanged(expected, actual) => HeadChanged::new_err((expected, actual)),
             Error::ConflictsInTree => ConflictsInTree::new_err(()),
@@ -1908,19 +1912,22 @@ fn test_conflicts_in_tree() {
 
 #[test]
 fn test_project_creation_timeout() {
-    let e = Error::ProjectCreationTimeout("foo".to_string(), chrono::Duration::seconds(0));
+    let e = Error::ProjectCreationTimeout("foo".to_string(), chrono::Duration::seconds(50));
     let p: PyErr = e.into();
     // Verify that p is an instance of ProjectCreationTimeout
     Python::attach(|py| {
         assert!(p.is_instance_of::<ProjectCreationTimeout>(py), "{}", p);
+        assert_eq!(
+            p.value(py).str().unwrap().to_string(),
+            "Timeout (50s) while waiting for project foo to be created."
+        );
     });
 }
 
 #[test]
 fn test_project_creation_timeout_from_python() {
-    Python::attach(|py| {
-        let timeout = chrono::Duration::seconds(50).into_pyobject(py).unwrap();
-        let err = ProjectCreationTimeout::new_err(("myproject", timeout.unbind()));
+    Python::attach(|_py| {
+        let err = ProjectCreationTimeout::new_err(("myproject", 50));
         match Error::from(err) {
             Error::ProjectCreationTimeout(project, timeout) => {
                 assert_eq!(project, "myproject");
