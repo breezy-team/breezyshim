@@ -132,6 +132,27 @@ pub(crate) fn possible_transports_from_py(
     possible_transports.extend(list.iter().map(|t| Transport(t.unbind())));
 }
 
+/// What a location is going to be used for.
+///
+/// Breezy uses this when resolving a location, e.g. to decide whether Git
+/// `pushInsteadOf` rules apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// The location is only read from.
+    Read,
+    /// The location is written to.
+    Write,
+}
+
+impl Purpose {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Purpose::Read => "read",
+            Purpose::Write => "write",
+        }
+    }
+}
+
 /// Get a transport for a given URL.
 ///
 /// # Arguments
@@ -141,6 +162,20 @@ pub fn get_transport(
     url: &url::Url,
     possible_transports: Option<&mut Vec<Transport>>,
 ) -> Result<Transport, Error> {
+    get_transport_with_purpose(url, possible_transports, None)
+}
+
+/// Get a transport for a given URL, optionally stating what it will be used for.
+///
+/// # Arguments
+/// * `url` - The URL to get a transport for
+/// * `possible_transports` - Optional list of transports to try reusing
+/// * `purpose` - Optional indication of what the transport will be used for
+pub fn get_transport_with_purpose(
+    url: &url::Url,
+    possible_transports: Option<&mut Vec<Transport>>,
+    purpose: Option<Purpose>,
+) -> Result<Transport, Error> {
     pyo3::Python::attach(|py| {
         let urlutils = py.import("breezy.transport").unwrap();
         let kwargs = PyDict::new(py);
@@ -149,6 +184,9 @@ pub fn get_transport(
             .map(|t| possible_transports_to_py(py, t))
             .transpose()?;
         kwargs.set_item("possible_transports", list.as_ref())?;
+        if let Some(purpose) = purpose {
+            kwargs.set_item("purpose", purpose.as_str())?;
+        }
         let o = urlutils.call_method("get_transport", (url.to_string(),), Some(&kwargs));
         if let (Some(list), Some(possible_transports)) = (list.as_ref(), possible_transports) {
             possible_transports_from_py(list, possible_transports);
