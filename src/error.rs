@@ -94,7 +94,8 @@ macro_rules! versioned_exception {
 // Not in Breezy before 3.3.27.
 versioned_exception!(
     MergeRequestsDisabled,
-    ("breezy.forge", "MergeRequestsDisabled")
+    ("breezy.forge", "MergeRequestsDisabled"),
+    ("breezy.plugins.gitlab.forge", "MergeRequestsDisabled")
 );
 versioned_exception!(
     ObjectNotLocked,
@@ -1909,6 +1910,37 @@ fn test_head_changed() {
         Error::HeadChanged(expected, Some(actual))
             if expected.as_bytes() == b"git-v1:a" && actual.as_bytes() == b"git-v1:b"
     ));
+}
+
+#[test]
+fn test_merge_requests_disabled() {
+    Python::attach(|py| {
+        // Breezy before 3.3.27 lacks the exception; define it where 3.3.27 does.
+        py.run(
+            c"import breezy.plugins.gitlab.forge as forge
+from breezy import errors
+
+if not hasattr(forge, 'MergeRequestsDisabled'):
+    class MergeRequestsDisabled(errors.BzrError):
+        _fmt = 'Merge requests on project %(project)s are disabled.'
+
+        def __init__(self, project):
+            super().__init__(project=project)
+
+    forge.MergeRequestsDisabled = MergeRequestsDisabled
+",
+            None,
+            None,
+        )
+        .unwrap();
+    });
+    let p: PyErr = Error::MergeRequestsDisabled("debian/foo".to_string()).into();
+    let e = Error::from(p);
+    assert!(
+        matches!(&e, Error::MergeRequestsDisabled(project) if project == "debian/foo"),
+        "{:?}",
+        e
+    );
 }
 
 #[test]
