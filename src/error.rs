@@ -92,7 +92,10 @@ macro_rules! versioned_exception {
 }
 
 // Not in Breezy before 3.3.27.
-versioned_exception!(MergeRequestsDisabled, ("breezy.forge", "MergeRequestsDisabled"));
+versioned_exception!(
+    MergeRequestsDisabled,
+    ("breezy.forge", "MergeRequestsDisabled")
+);
 versioned_exception!(
     ObjectNotLocked,
     ("breezy.errors", "ObjectNotLocked"),
