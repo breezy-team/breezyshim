@@ -91,6 +91,8 @@ macro_rules! versioned_exception {
     };
 }
 
+// Not in Breezy before 3.3.27.
+versioned_exception!(MergeRequestsDisabled, ("breezy.forge", "MergeRequestsDisabled"));
 versioned_exception!(
     ObjectNotLocked,
     ("breezy.errors", "ObjectNotLocked"),
@@ -339,6 +341,8 @@ pub enum Error {
     NoSuchProject(String),
     /// Forking is disabled for the specified project.
     ForkingDisabled(String),
+    /// Merge requests are turned off for the specified project.
+    MergeRequestsDisabled(String),
     /// The project creation timed out.
     ProjectCreationTimeout(String, chrono::Duration),
     /// A conflict occurred in GitLab.
@@ -506,6 +510,7 @@ impl std::fmt::Display for Error {
             Self::RevisionNotPresent(rev) => write!(f, "Revision not present: {}", rev),
             Self::NoSuchProject(p) => write!(f, "No such project: {}", p),
             Self::ForkingDisabled(p) => write!(f, "Forking disabled: {}", p),
+            Self::MergeRequestsDisabled(p) => write!(f, "Merge requests disabled: {}", p),
             Self::ProjectCreationTimeout(p, t) => {
                 write!(
                     f,
@@ -842,6 +847,8 @@ impl From<PyErr> for Error {
                 Error::NoSuchProject(value.getattr("project").unwrap().extract().unwrap())
             } else if err.is_instance_of::<ForkingDisabled>(py) {
                 Error::ForkingDisabled(value.getattr("project").unwrap().extract().unwrap())
+            } else if MergeRequestsDisabled::matches(&err, py) {
+                Error::MergeRequestsDisabled(value.getattr("project").unwrap().extract().unwrap())
             } else if err.is_instance_of::<ProjectCreationTimeout>(py) {
                 // breezy reports the timeout as a number of seconds.
                 let seconds: f64 = value.getattr("timeout").unwrap().extract().unwrap();
@@ -1050,6 +1057,7 @@ impl From<Error> for PyErr {
             Error::RevisionNotPresent(rev) => RevisionNotPresent::new_err((rev.to_string(),)),
             Error::NoSuchProject(p) => NoSuchProject::new_err((p,)),
             Error::ForkingDisabled(p) => ForkingDisabled::new_err((p,)),
+            Error::MergeRequestsDisabled(p) => MergeRequestsDisabled::new_err((p,)),
             Error::ProjectCreationTimeout(p, t) => {
                 ProjectCreationTimeout::new_err((p, t.num_seconds()))
             }
