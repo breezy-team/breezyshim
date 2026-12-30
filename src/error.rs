@@ -674,13 +674,12 @@ impl From<PyErr> for Error {
                     .getattr("errno")
                     .ok()
                     .and_then(|errno| errno.extract::<i32>().ok());
-                Error::Socket(
-                    match errno {
-                        Some(errno) => std::io::Error::from_raw_os_error(errno),
-                        None => std::io::Error::other(msg.clone()),
-                    },
-                    Some(msg),
-                )
+                match errno {
+                    Some(errno) => {
+                        Error::Socket(std::io::Error::from_raw_os_error(errno), Some(msg))
+                    }
+                    None => Error::Socket(std::io::Error::other(msg), None),
+                }
             } else if err.is_instance_of::<ForgeLoginRequired>(py) {
                 Error::ForgeLoginRequired
             } else if err.is_instance_of::<UnsupportedForge>(py) {
@@ -1498,13 +1497,13 @@ fn test_socket_error_without_errno() {
                 .call1(("Name or service not known",))
                 .unwrap(),
         );
-        match Error::from(err) {
-            Error::Socket(e, detail) => {
-                assert!(e.raw_os_error().is_none());
-                assert_eq!(detail.as_deref(), Some("Name or service not known"));
-            }
-            other => panic!("Expected Socket, got {:?}", other),
-        }
+        let err = Error::from(err);
+        assert!(
+            matches!(&err, Error::Socket(e, None) if e.raw_os_error().is_none()),
+            "{:?}",
+            err
+        );
+        assert_eq!(err.to_string(), "socket error: Name or service not known");
     });
 }
 
