@@ -92,6 +92,24 @@ pub trait WorkingTree: MutableTree {
     /// `Ok(())` on success, or an error if the revert failed.
     fn revert(&self, filenames: Option<&[&Path]>) -> Result<(), Error>;
 
+    /// Make files the same as in another tree.
+    ///
+    /// This also resolves conflicts in those files, but leaves pending merges alone.
+    ///
+    /// # Parameters
+    ///
+    /// * `tree` - The tree to take the files from.
+    /// * `filenames` - The files to change. Files that are not in `tree` are removed.
+    ///
+    /// # Returns
+    ///
+    /// Conflicts with other files in the working tree.
+    fn revert_to_tree(
+        &self,
+        tree: &dyn PyTree,
+        filenames: &[&Path],
+    ) -> Result<Vec<crate::tree::Conflict>, Error>;
+
     /// Create a commit builder for this working tree.
     ///
     /// # Returns
@@ -442,6 +460,31 @@ impl<T: ?Sized + PyWorkingTree> WorkingTree for T {
             self.to_object(py)
                 .call_method1(py, "revert", (file_paths,))?;
             Ok(())
+        })
+    }
+
+    fn revert_to_tree(
+        &self,
+        tree: &dyn PyTree,
+        filenames: &[&Path],
+    ) -> Result<Vec<crate::tree::Conflict>, Error> {
+        Python::attach(|py| {
+            let kwargs = pyo3::types::PyDict::new(py);
+            kwargs.set_item(
+                "filenames",
+                filenames
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<String>>(),
+            )?;
+            kwargs.set_item("old_tree", tree.to_object(py))?;
+            kwargs.set_item("backups", false)?;
+            self.to_object(py)
+                .call_method(py, "revert", (), Some(&kwargs))?
+                .bind(py)
+                .try_iter()?
+                .map(|c| Ok(c?.extract()?))
+                .collect()
         })
     }
 
@@ -1335,5 +1378,48 @@ impl From<Py<PyAny>> for GenericWorkingTree {
     /// A new WorkingTree instance.
     fn from(obj: Py<PyAny>) -> Self {
         GenericWorkingTree(obj)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controldir::create_standalone_workingtree;
+    use crate::repository::Repository;
+    use crate::testing::TestEnv;
+    use crate::tree::Tree;
+
+    #[test]
+    #[serial_test::serial]
+    fn test_revert_to_tree() {
+        let env = TestEnv::new();
+        let wt = create_standalone_workingtree(&env.working_dir, "2a").unwrap();
+        let write = |name: &str, contents: &str| {
+            std::fs::write(env.working_dir.join(name), contents).unwrap()
+        };
+        let [changed, other, removed, added] =
+            ["changed", "other", "removed", "added"].map(Path::new);
+        write("changed", "old\n");
+        write("other", "old\n");
+        write("removed", "old\n");
+        wt.add(&[changed, other, removed]).unwrap();
+        let old = wt.build_commit().message("Old").commit().unwrap();
+        write("changed", "new\n");
+        write("other", "new\n");
+        write("added", "new\n");
+        wt.add(&[added]).unwrap();
+        wt.remove(&[removed]).unwrap();
+        std::fs::remove_file(env.working_dir.join(removed)).unwrap();
+        wt.build_commit().message("New").commit().unwrap();
+
+        let old_tree = wt.branch().repository().revision_tree(&old).unwrap();
+        let conflicts = wt
+            .revert_to_tree(&old_tree, &[changed, removed, added])
+            .unwrap();
+        assert!(conflicts.is_empty());
+        assert_eq!(wt.get_file_text(changed).unwrap(), b"old\n");
+        assert_eq!(wt.get_file_text(other).unwrap(), b"new\n");
+        assert_eq!(wt.get_file_text(removed).unwrap(), b"old\n");
+        assert!(!wt.has_filename(added));
     }
 }
