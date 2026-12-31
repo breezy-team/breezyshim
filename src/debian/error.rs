@@ -1,7 +1,9 @@
 use crate::error::Error as BrzError;
 use debversion::Version;
+use pyo3::exceptions::PyValueError;
 use pyo3::import_exception;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 pyo3::import_exception!(breezy.plugins.debian.builder, BuildFailedError);
 import_exception!(breezy.plugins.debian.import_dsc, UpstreamAlreadyImported);
@@ -10,6 +12,31 @@ import_exception!(breezy.plugins.debian.upstream, PackageVersionNotPresent);
 import_exception!(breezy.plugins.debian.upstream, MissingUpstreamTarball);
 import_exception!(breezy.plugins.debian.changelog, UnreleasedChanges);
 import_exception!(breezy.plugins.debian.import_dsc, VersionAlreadyImported);
+import_exception!(
+    breezy.plugins.debian.import_dsc,
+    UpstreamBranchAlreadyMerged
+);
+import_exception!(breezy.plugins.debian.import_dsc, CorruptUpstreamSourceFile);
+import_exception!(
+    breezy.plugins.debian.upstream.branch,
+    PreviousVersionTagMissing
+);
+import_exception!(breezy.plugins.debian.upstream.pristinetar, PristineTarError);
+import_exception!(breezy.plugins.debian.upstream.uscan, UScanError);
+import_exception!(breezy.plugins.debian.upstream.uscan, NoWatchFile);
+import_exception!(
+    breezy.plugins.debian.upstream.uscan,
+    WatchLineWithoutMatches
+);
+import_exception!(
+    breezy.plugins.debian.repack_tarball,
+    UnsupportedRepackFormat
+);
+import_exception!(breezy.plugins.debian.util, InconsistentSourceFormatError);
+import_exception!(debmutate.watch, WatchSyntaxError);
+import_exception!(breezy.plugins.quilt.quilt, QuiltError);
+import_exception!(breezy.plugins.debian.quilt_refresh, QuiltPatchPushFailure);
+import_exception!(breezy.plugins.debian.quilt_refresh, QuiltPatchDoesNotApply);
 
 /// Errors that can occur in Debian-specific operations.
 #[derive(Debug)]
@@ -31,6 +58,13 @@ pub enum Error {
     },
     /// A distribution command failed.
     DistCommandFailed(String),
+    /// A distribution command failed, and reported what kind of failure it was.
+    DistCommandFailedWithKind {
+        /// Description of the failure.
+        error: String,
+        /// The kind of failure, e.g. "missing-python-module".
+        kind: String,
+    },
     /// A package version wasn't found in the repository.
     PackageVersionNotPresent {
         /// The name of the package.
@@ -49,6 +83,49 @@ pub enum Error {
     UnreleasedChanges,
     /// An error occurred when parsing the changelog.
     ChangeLogError(debian_changelog::Error),
+    /// The revision of the upstream branch has already been merged.
+    UpstreamBranchAlreadyMerged,
+    /// An upstream source file is corrupt.
+    CorruptUpstreamSourceFile {
+        /// Path to the file.
+        filename: String,
+        /// Why the file could not be read.
+        reason: String,
+    },
+    /// There is no tag for the previous upstream version in the upstream branch.
+    PreviousVersionTagMissing {
+        /// The previous upstream version.
+        version: String,
+        /// Name of the missing tag, or of the package if the tag name isn't known.
+        tag_name: String,
+    },
+    /// pristine-tar failed.
+    PristineTarError(String),
+    /// uscan failed.
+    UScanError(String),
+    /// The tree does not have a watch file at the given path.
+    NoWatchFile(String),
+    /// uscan found no files that match a line in the watch file.
+    WatchLineWithoutMatches(String),
+    /// The watch file could not be parsed.
+    WatchSyntaxError(String),
+    /// The file at the given location can not be repacked.
+    UnsupportedRepackFormat(String),
+    /// The source format and the version disagree about whether a package is native.
+    InconsistentSourceFormat(String),
+    /// Running quilt failed.
+    QuiltError {
+        /// Exit code of quilt.
+        retcode: i32,
+        /// What quilt wrote to standard error.
+        stderr: String,
+        /// Any further output of quilt.
+        extra: String,
+    },
+    /// The quilt patch with the given name could not be pushed.
+    QuiltPatchPushFailure(String),
+    /// The quilt patch with the given name does not apply.
+    QuiltPatchDoesNotApply(String),
 }
 
 impl std::fmt::Display for Error {
@@ -71,6 +148,50 @@ impl std::fmt::Display for Error {
                 )
             }
             Error::UnreleasedChanges => write!(f, "Unreleased changes"),
+            Error::DistCommandFailedWithKind { error, kind } => {
+                write!(f, "Dist command failed: {} ({})", error, kind)
+            }
+            Error::UpstreamBranchAlreadyMerged => write!(
+                f,
+                "That revision of the upstream branch has already been merged"
+            ),
+            Error::CorruptUpstreamSourceFile { filename, reason } => {
+                write!(f, "Corrupt upstream source file {}: {}", filename, reason)
+            }
+            Error::PreviousVersionTagMissing { version, tag_name } => write!(
+                f,
+                "Unable to find the tag for the previous upstream version ({}) \
+                 in the upstream branch: {}",
+                version, tag_name
+            ),
+            Error::PristineTarError(err) => {
+                write!(f, "There was an error using pristine-tar: {}", err)
+            }
+            Error::UScanError(err) => write!(f, "UScan failed to run: {}", err),
+            Error::NoWatchFile(path) => write!(f, "No watch file {}", path),
+            Error::WatchLineWithoutMatches(line) => {
+                write!(f, "No matching files for watch line {}", line)
+            }
+            Error::WatchSyntaxError(err) => write!(f, "{}", err),
+            Error::UnsupportedRepackFormat(location) => {
+                write!(f, "Unable to repack {}: unsupported format", location)
+            }
+            Error::InconsistentSourceFormat(err) => write!(f, "{}", err),
+            Error::QuiltError {
+                retcode,
+                stderr,
+                extra,
+            } => write!(
+                f,
+                "An error ({}) occurred running quilt: {}{}",
+                retcode, stderr, extra
+            ),
+            Error::QuiltPatchPushFailure(name) => {
+                write!(f, "An error occurred pushing quilt patch {}", name)
+            }
+            Error::QuiltPatchDoesNotApply(name) => {
+                write!(f, "Quilt patch {} does not apply", name)
+            }
             Error::ChangeLogError(err) => write!(f, "{}", err),
             Error::VersionAlreadyImported {
                 package,
@@ -101,6 +222,11 @@ impl From<debian_changelog::Error> for Error {
     }
 }
 
+/// Get the string form of an attribute, which may be an object such as a version or an exception.
+fn str_attr(value: &Bound<PyAny>, name: &str) -> String {
+    value.getattr(name).unwrap().str().unwrap().to_string()
+}
+
 impl From<PyErr> for Error {
     fn from(err: PyErr) -> Error {
         Python::attach(|py| {
@@ -118,7 +244,11 @@ impl From<PyErr> for Error {
                     }
                 } else if err.is_instance_of::<DistCommandFailed>(py) {
                     let v = err.value(py);
-                    Error::DistCommandFailed(v.getattr("error").unwrap().extract().unwrap())
+                    let error = v.getattr("error").unwrap().extract().unwrap();
+                    match v.getattr("kind").unwrap().extract().unwrap() {
+                        Some(kind) => Error::DistCommandFailedWithKind { error, kind },
+                        None => Error::DistCommandFailed(error),
+                    }
                 } else if err.is_instance_of::<PackageVersionNotPresent>(py) {
                     let v = err.value(py);
                     Error::PackageVersionNotPresent {
@@ -135,6 +265,45 @@ impl From<PyErr> for Error {
                     Error::BuildFailed
                 } else if err.is_instance_of::<UnreleasedChanges>(py) {
                     Error::UnreleasedChanges
+                } else if err.is_instance_of::<UpstreamBranchAlreadyMerged>(py) {
+                    Error::UpstreamBranchAlreadyMerged
+                } else if err.is_instance_of::<CorruptUpstreamSourceFile>(py) {
+                    let v = err.value(py);
+                    Error::CorruptUpstreamSourceFile {
+                        filename: str_attr(v, "filename"),
+                        reason: str_attr(v, "reason"),
+                    }
+                } else if err.is_instance_of::<PreviousVersionTagMissing>(py) {
+                    let v = err.value(py);
+                    Error::PreviousVersionTagMissing {
+                        version: str_attr(v, "version"),
+                        tag_name: str_attr(v, "tag_name"),
+                    }
+                } else if err.is_instance_of::<PristineTarError>(py) {
+                    Error::PristineTarError(str_attr(err.value(py), "error"))
+                } else if err.is_instance_of::<UScanError>(py) {
+                    Error::UScanError(str_attr(err.value(py), "errors"))
+                } else if err.is_instance_of::<NoWatchFile>(py) {
+                    Error::NoWatchFile(str_attr(err.value(py), "path"))
+                } else if err.is_instance_of::<WatchLineWithoutMatches>(py) {
+                    Error::WatchLineWithoutMatches(str_attr(err.value(py), "line"))
+                } else if err.is_instance_of::<WatchSyntaxError>(py) {
+                    Error::WatchSyntaxError(err.value(py).to_string())
+                } else if err.is_instance_of::<UnsupportedRepackFormat>(py) {
+                    Error::UnsupportedRepackFormat(str_attr(err.value(py), "location"))
+                } else if err.is_instance_of::<InconsistentSourceFormatError>(py) {
+                    Error::InconsistentSourceFormat(err.value(py).to_string())
+                } else if err.is_instance_of::<QuiltError>(py) {
+                    let v = err.value(py);
+                    Error::QuiltError {
+                        retcode: v.getattr("retcode").unwrap().extract().unwrap(),
+                        stderr: str_attr(v, "stderr"),
+                        extra: str_attr(v, "extra"),
+                    }
+                } else if err.is_instance_of::<QuiltPatchPushFailure>(py) {
+                    Error::QuiltPatchPushFailure(str_attr(err.value(py), "patch_name"))
+                } else if err.is_instance_of::<QuiltPatchDoesNotApply>(py) {
+                    Error::QuiltPatchDoesNotApply(str_attr(err.value(py), "patch_name"))
                 } else {
                     Error::BrzError(brz_error)
                 }
@@ -165,6 +334,47 @@ impl From<Error> for PyErr {
                 version,
                 tag_name,
             } => VersionAlreadyImported::new_err((package, version, tag_name)),
+            Error::DistCommandFailedWithKind { error, kind } => {
+                DistCommandFailed::new_err((error, kind))
+            }
+            Error::UpstreamBranchAlreadyMerged => UpstreamBranchAlreadyMerged::new_err(()),
+            Error::CorruptUpstreamSourceFile { filename, reason } => Python::attach(|py| {
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("filename", filename)?;
+                kwargs.set_item("reason", reason)?;
+                let cls = py.get_type::<CorruptUpstreamSourceFile>();
+                Ok(PyErr::from_value(cls.call((), Some(&kwargs))?))
+            })
+            .unwrap_or_else(|e: PyErr| e),
+            Error::PreviousVersionTagMissing { version, tag_name } => {
+                PreviousVersionTagMissing::new_err((version, tag_name))
+            }
+            Error::PristineTarError(err) => PristineTarError::new_err((err,)),
+            Error::UScanError(err) => UScanError::new_err((err,)),
+            Error::NoWatchFile(path) => {
+                Python::attach(|py| NoWatchFile::new_err((py.None(), path)))
+            }
+            Error::WatchLineWithoutMatches(line) => WatchLineWithoutMatches::new_err((line,)),
+            Error::WatchSyntaxError(err) => WatchSyntaxError::new_err((err,)),
+            Error::UnsupportedRepackFormat(location) => {
+                UnsupportedRepackFormat::new_err((location,))
+            }
+            Error::InconsistentSourceFormat(err) => PyValueError::new_err((err,)),
+            Error::QuiltError {
+                retcode,
+                stderr,
+                extra,
+            } => {
+                // The exception puts the blank line before its output back
+                let stdout = extra.strip_prefix("\n\n").map(|s| s.to_string());
+                QuiltError::new_err((retcode, stdout, stderr))
+            }
+            Error::QuiltPatchPushFailure(name) => {
+                Python::attach(|py| QuiltPatchPushFailure::new_err((name, py.None())))
+            }
+            Error::QuiltPatchDoesNotApply(name) => {
+                Python::attach(|py| QuiltPatchDoesNotApply::new_err((name, py.None())))
+            }
         }
     }
 }
@@ -207,5 +417,48 @@ mod tests {
             format!("{:?}", Error::from(err)),
             "PackageVersionNotPresent { package: \"foo\", version: \"1.0\" }"
         );
+    }
+
+    #[test]
+    fn test_roundtrip() {
+        crate::init();
+        if Python::attach(|py| {
+            py.import("breezy.plugins.debian").is_err()
+                || py.import("breezy.plugins.debian.quilt_refresh").is_err()
+        }) {
+            return;
+        }
+        let s = |s: &str| s.to_string();
+        for err in [
+            Error::DistCommandFailedWithKind {
+                error: s("boom"),
+                kind: s("missing-command"),
+            },
+            Error::UpstreamBranchAlreadyMerged,
+            Error::CorruptUpstreamSourceFile {
+                filename: s("foo.tar.gz"),
+                reason: s("truncated"),
+            },
+            Error::PreviousVersionTagMissing {
+                version: s("1.0"),
+                tag_name: s("v1.0"),
+            },
+            Error::PristineTarError(s("no delta")),
+            Error::UScanError(s("no such host")),
+            Error::NoWatchFile(s("debian/watch")),
+            Error::WatchLineWithoutMatches(s("https://example.com/ foo")),
+            Error::WatchSyntaxError(s("line 1")),
+            Error::UnsupportedRepackFormat(s("foo.rar")),
+            Error::QuiltError {
+                retcode: 1,
+                stderr: s("err"),
+                extra: s("\n\nout"),
+            },
+            Error::QuiltPatchPushFailure(s("fix.patch")),
+            Error::QuiltPatchDoesNotApply(s("fix.patch")),
+        ] {
+            let expected = format!("{:?}", err);
+            assert_eq!(format!("{:?}", Error::from(PyErr::from(err))), expected);
+        }
     }
 }
