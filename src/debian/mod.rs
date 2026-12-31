@@ -344,11 +344,18 @@ pub(crate) mod tests {
     /// Set up a test environment with a new working tree, or return `None`
     /// if the brz-debian plugin is not installed and the test should be skipped.
     pub(crate) fn setup() -> Option<(crate::testing::TestEnv, GenericWorkingTree)> {
+        setup_format("2a")
+    }
+
+    /// Like `setup`, but for a working tree in the given format.
+    pub(crate) fn setup_format(
+        format: &str,
+    ) -> Option<(crate::testing::TestEnv, GenericWorkingTree)> {
         let env = crate::testing::TestEnv::new();
         if Python::attach(|py| py.import("breezy.plugins.debian").is_err()) {
             return None;
         }
-        let wt = create_standalone_workingtree(&env.working_dir, "2a").unwrap();
+        let wt = create_standalone_workingtree(&env.working_dir, format).unwrap();
         Some((env, wt))
     }
 
