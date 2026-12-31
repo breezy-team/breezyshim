@@ -447,6 +447,92 @@ impl UpstreamBranchSource {
     }
 }
 
+/// Upstream source that uses the `debian/watch` file.
+pub struct UScanSource(Py<PyAny>);
+
+impl PyUpstreamSource for UScanSource {
+    fn as_pyobject(&self) -> &Py<PyAny> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for UScanSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        Python::attach(|py| write!(f, "{:?}", self.0.bind(py)))
+    }
+}
+
+impl UScanSource {
+    /// Create a source for the watch file in a tree.
+    ///
+    /// # Arguments
+    /// * `tree` - The packaging tree
+    /// * `subpath` - Path to the package in the tree
+    /// * `top_level` - Whether the packaging is in the root, rather than in `debian/`
+    /// * `auto_fix` - Whether to fix known problems in the watch file before using it
+    /// * `skip_signatures` - Whether to skip verifying signatures
+    ///
+    /// # Returns
+    /// The source, or `Error::NoWatchFile` if there is no watch file
+    pub fn from_tree(
+        tree: &dyn PyTree,
+        subpath: &Path,
+        top_level: bool,
+        auto_fix: bool,
+        skip_signatures: bool,
+    ) -> Result<Self, Error> {
+        Python::attach(|py| {
+            let m = py.import("breezy.plugins.debian.upstream.uscan")?;
+            Ok(Self(
+                m.getattr("UScanSource")?
+                    .call_method1(
+                        "from_tree",
+                        (
+                            tree.to_object(py),
+                            subpath.to_string_lossy(),
+                            top_level,
+                            auto_fix,
+                            skip_signatures,
+                        ),
+                    )?
+                    .into(),
+            ))
+        })
+    }
+}
+
+/// Upstream source for a single tarball.
+pub struct TarfileSource(Py<PyAny>);
+
+impl PyUpstreamSource for TarfileSource {
+    fn as_pyobject(&self) -> &Py<PyAny> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TarfileSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        Python::attach(|py| write!(f, "{:?}", self.0.bind(py)))
+    }
+}
+
+impl TarfileSource {
+    /// Create a source for a tarball.
+    ///
+    /// # Arguments
+    /// * `path` - Path of the tarball
+    /// * `version` - Upstream version, or `None` to take it from the name of the tarball
+    pub fn new(path: &Path, version: Option<&str>) -> Result<Self, Error> {
+        Python::attach(|py| {
+            let m = py.import("breezy.plugins.debian.upstream")?;
+            Ok(Self(
+                m.call_method1("TarfileSource", (path.to_string_lossy(), version))?
+                    .into(),
+            ))
+        })
+    }
+}
+
 impl PyUpstreamSource for PristineTarSource {
     fn as_pyobject(&self) -> &Py<PyAny> {
         &self.0
@@ -608,6 +694,40 @@ mod tests {
             None::<fn(&dyn PyTree, &str, &str, &Path, &Path) -> Result<OsString, Error>>,
         )
         .unwrap()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_uscan_source() {
+        let Some((env, wt)) = setup() else { return };
+        let from_tree = || UScanSource::from_tree(&wt, Path::new(""), false, false, false);
+        assert!(matches!(
+            from_tree(),
+            Err(Error::NoWatchFile(path)) if path == "debian/watch"
+        ));
+
+        std::fs::create_dir(env.working_dir.join("debian")).unwrap();
+        std::fs::write(env.working_dir.join("debian/watch"), "version=4\n").unwrap();
+        wt.add(&[Path::new("debian"), Path::new("debian/watch")])
+            .unwrap();
+        from_tree().unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_tarfile_source() {
+        let Some((env, _wt)) = setup() else { return };
+        let path = env.temp_dir.path().join("foo-1.0.tar.gz");
+        std::fs::write(&path, "").unwrap();
+        let source = TarfileSource::new(&path, None).unwrap();
+        assert_eq!(
+            source.get_latest_version(Some("foo"), None).unwrap(),
+            Some(("1.0".to_string(), "1.0".to_string()))
+        );
+        assert!(matches!(
+            source.fetch_tarballs(Some("foo"), "2.0", env.temp_dir.path(), None),
+            Err(Error::PackageVersionNotPresent { version, .. }) if version == "2.0"
+        ));
     }
 
     #[test]
