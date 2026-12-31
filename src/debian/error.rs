@@ -64,6 +64,8 @@ pub enum Error {
         error: String,
         /// The kind of failure, e.g. "missing-python-module".
         kind: String,
+        /// What the failure is about, e.g. the name of the missing module.
+        details: Option<serde_json::Value>,
     },
     /// A package version wasn't found in the repository.
     PackageVersionNotPresent {
@@ -148,7 +150,7 @@ impl std::fmt::Display for Error {
                 )
             }
             Error::UnreleasedChanges => write!(f, "Unreleased changes"),
-            Error::DistCommandFailedWithKind { error, kind } => {
+            Error::DistCommandFailedWithKind { error, kind, .. } => {
                 write!(f, "Dist command failed: {} ({})", error, kind)
             }
             Error::UpstreamBranchAlreadyMerged => write!(
@@ -227,6 +229,21 @@ fn str_attr(value: &Bound<PyAny>, name: &str) -> String {
     value.getattr(name).unwrap().str().unwrap().to_string()
 }
 
+/// Get the details of a DistCommandFailed, which older versions of brz-debian don't have.
+fn dist_failure_details(err: &Bound<PyAny>) -> PyResult<Option<serde_json::Value>> {
+    let Some(details) = err.getattr_opt("details")?.filter(|d| !d.is_none()) else {
+        return Ok(None);
+    };
+    let json: String = err
+        .py()
+        .import("json")?
+        .call_method1("dumps", (details,))?
+        .extract()?;
+    serde_json::from_str(&json)
+        .map(Some)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 impl From<PyErr> for Error {
     fn from(err: PyErr) -> Error {
         Python::attach(|py| {
@@ -246,7 +263,11 @@ impl From<PyErr> for Error {
                     let v = err.value(py);
                     let error = v.getattr("error").unwrap().extract().unwrap();
                     match v.getattr("kind").unwrap().extract().unwrap() {
-                        Some(kind) => Error::DistCommandFailedWithKind { error, kind },
+                        Some(kind) => Error::DistCommandFailedWithKind {
+                            error,
+                            kind,
+                            details: dist_failure_details(v).unwrap(),
+                        },
                         None => Error::DistCommandFailed(error),
                     }
                 } else if err.is_instance_of::<PackageVersionNotPresent>(py) {
@@ -334,9 +355,22 @@ impl From<Error> for PyErr {
                 version,
                 tag_name,
             } => VersionAlreadyImported::new_err((package, version, tag_name)),
-            Error::DistCommandFailedWithKind { error, kind } => {
-                DistCommandFailed::new_err((error, kind))
-            }
+            Error::DistCommandFailedWithKind {
+                error,
+                kind,
+                details: None,
+            } => DistCommandFailed::new_err((error, kind)),
+            Error::DistCommandFailedWithKind {
+                error,
+                kind,
+                details: Some(details),
+            } => Python::attach(|py| {
+                let details = py
+                    .import("json")?
+                    .call_method1("loads", (details.to_string(),))?;
+                Ok(DistCommandFailed::new_err((error, kind, details.unbind())))
+            })
+            .unwrap_or_else(|e: PyErr| e),
             Error::UpstreamBranchAlreadyMerged => UpstreamBranchAlreadyMerged::new_err(()),
             Error::CorruptUpstreamSourceFile { filename, reason } => Python::attach(|py| {
                 let kwargs = PyDict::new(py);
@@ -433,6 +467,7 @@ mod tests {
             Error::DistCommandFailedWithKind {
                 error: s("boom"),
                 kind: s("missing-command"),
+                details: None,
             },
             Error::UpstreamBranchAlreadyMerged,
             Error::CorruptUpstreamSourceFile {
@@ -459,6 +494,36 @@ mod tests {
         ] {
             let expected = format!("{:?}", err);
             assert_eq!(format!("{:?}", Error::from(PyErr::from(err))), expected);
+        }
+    }
+
+    #[test]
+    fn test_dist_failure_details_roundtrip() {
+        crate::init();
+        let supported = Python::attach(|py| {
+            let module = py.import("breezy.plugins.debian.upstream.branch").ok()?;
+            let cls = module.getattr("DistCommandFailed").ok()?;
+            cls.call1(("boom", "kind", py.None())).ok().map(|_| ())
+        });
+        if supported.is_none() {
+            return;
+        }
+        let details = serde_json::json!({"package": "treeio", "minimum_version": null});
+        let err = Error::DistCommandFailedWithKind {
+            error: "boom".to_string(),
+            kind: "missing-r-package".to_string(),
+            details: Some(details.clone()),
+        };
+        match Error::from(PyErr::from(err)) {
+            Error::DistCommandFailedWithKind {
+                error,
+                kind,
+                details: actual,
+            } => assert_eq!(
+                ("boom", "missing-r-package", Some(details)),
+                (error.as_str(), kind.as_str(), actual)
+            ),
+            other => panic!("unexpected error: {:?}", other),
         }
     }
 }
