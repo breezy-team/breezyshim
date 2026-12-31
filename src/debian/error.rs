@@ -152,9 +152,9 @@ impl From<Error> for PyErr {
             Error::BuildFailed => BuildFailedError::new_err(("Build failed",)),
             Error::UpstreamAlreadyImported(version) => UpstreamAlreadyImported::new_err((version,)),
             Error::DistCommandFailed(err) => DistCommandFailed::new_err((err,)),
-            Error::PackageVersionNotPresent { package, version } => {
-                PackageVersionNotPresent::new_err((package, version))
-            }
+            Error::PackageVersionNotPresent { package, version } => Python::attach(|py| {
+                PackageVersionNotPresent::new_err((package, version, py.None()))
+            }),
             Error::MissingUpstreamTarball { package, version } => {
                 MissingUpstreamTarball::new_err((package, version))
             }
@@ -191,5 +191,21 @@ mod tests {
                 other => panic!("expected DistCommandFailed, got {:?}", other),
             }
         });
+    }
+
+    #[test]
+    fn test_package_version_not_present_roundtrip() {
+        crate::init();
+        if Python::attach(|py| py.import("breezy.plugins.debian").is_err()) {
+            return;
+        }
+        let err = PyErr::from(Error::PackageVersionNotPresent {
+            package: "foo".to_string(),
+            version: "1.0".to_string(),
+        });
+        assert_eq!(
+            format!("{:?}", Error::from(err)),
+            "PackageVersionNotPresent { package: \"foo\", version: \"1.0\" }"
+        );
     }
 }
