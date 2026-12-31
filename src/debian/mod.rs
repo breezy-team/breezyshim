@@ -14,7 +14,10 @@ pub mod error;
 pub mod import_dsc;
 /// Module for merging upstream changes into Debian packages.
 pub mod merge_upstream;
+/// Module for releasing Debian packages.
 pub mod release;
+/// Module for updating packaging to match upstream changes.
+pub mod update_packaging;
 /// Module for working with upstream sources in Debian packages.
 pub mod upstream;
 /// Module for checking if a Debian package in version control is up to date with the archive.
