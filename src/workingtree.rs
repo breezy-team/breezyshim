@@ -1392,34 +1392,36 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn test_revert_to_tree() {
-        let env = TestEnv::new();
-        let wt = create_standalone_workingtree(&env.working_dir, "2a").unwrap();
-        let write = |name: &str, contents: &str| {
-            std::fs::write(env.working_dir.join(name), contents).unwrap()
-        };
-        let [changed, other, removed, added] =
-            ["changed", "other", "removed", "added"].map(Path::new);
-        write("changed", "old\n");
-        write("other", "old\n");
-        write("removed", "old\n");
-        wt.add(&[changed, other, removed]).unwrap();
-        let old = wt.build_commit().message("Old").commit().unwrap();
-        write("changed", "new\n");
-        write("other", "new\n");
-        write("added", "new\n");
-        wt.add(&[added]).unwrap();
-        wt.remove(&[removed]).unwrap();
-        std::fs::remove_file(env.working_dir.join(removed)).unwrap();
-        wt.build_commit().message("New").commit().unwrap();
+        for format in ["2a", "git"] {
+            let env = TestEnv::new();
+            let wt = create_standalone_workingtree(&env.working_dir, format).unwrap();
+            let write = |name: &str, contents: &str| {
+                std::fs::write(env.working_dir.join(name), contents).unwrap()
+            };
+            let [changed, other, removed, added] =
+                ["changed", "other", "removed", "added"].map(Path::new);
+            write("changed", "old\n");
+            write("other", "old\n");
+            write("removed", "old\n");
+            wt.add(&[changed, other, removed]).unwrap();
+            let old = wt.build_commit().message("Old").commit().unwrap();
+            write("changed", "new\n");
+            write("other", "new\n");
+            write("added", "new\n");
+            wt.add(&[added]).unwrap();
+            wt.remove(&[removed]).unwrap();
+            std::fs::remove_file(env.working_dir.join(removed)).unwrap();
+            wt.build_commit().message("New").commit().unwrap();
 
-        let old_tree = wt.branch().repository().revision_tree(&old).unwrap();
-        let conflicts = wt
-            .revert_to_tree(&old_tree, &[changed, removed, added])
-            .unwrap();
-        assert!(conflicts.is_empty());
-        assert_eq!(wt.get_file_text(changed).unwrap(), b"old\n");
-        assert_eq!(wt.get_file_text(other).unwrap(), b"new\n");
-        assert_eq!(wt.get_file_text(removed).unwrap(), b"old\n");
-        assert!(!wt.has_filename(added));
+            let old_tree = wt.branch().repository().revision_tree(&old).unwrap();
+            let conflicts = wt
+                .revert_to_tree(&old_tree, &[changed, removed, added])
+                .unwrap();
+            assert!(conflicts.is_empty());
+            assert_eq!(wt.get_file_text(changed).unwrap(), b"old\n");
+            assert_eq!(wt.get_file_text(other).unwrap(), b"new\n");
+            assert_eq!(wt.get_file_text(removed).unwrap(), b"old\n");
+            assert!(!wt.has_filename(added));
+        }
     }
 }
