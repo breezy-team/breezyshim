@@ -302,6 +302,17 @@ pub fn tree_debian_tag_name(
     })
 }
 
+/// Return the URL of a branch, including the branch name.
+pub fn full_branch_url(branch: &dyn PyBranch) -> Result<url::Url, Error> {
+    Python::attach(|py| {
+        let url: String = py
+            .import("breezy.plugins.debian.util")?
+            .call_method1("full_branch_url", (branch.to_object(py),))?
+            .extract()?;
+        Ok(url.parse()?)
+    })
+}
+
 // TODO(jelmer): deduplicate this with the suite_to_distribution function
 // in debian-analyzer
 /// Infer the distribution from a suite.
@@ -329,6 +340,7 @@ pub fn suite_to_distribution(suite: &str) -> Option<Vendor> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::branch::Branch;
     use crate::controldir::create_standalone_workingtree;
     use crate::tree::MutableTree;
     use crate::workingtree::{GenericWorkingTree, WorkingTree};
@@ -411,5 +423,18 @@ pub(crate) mod tests {
             tree_debian_tag_name(&wt, &wt.branch(), Some(Path::new("")), None).unwrap(),
             "1.0"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_full_branch_url() {
+        let Some((_env, wt)) = setup() else { return };
+        wt.build_commit()
+            .message("one")
+            .allow_pointless(true)
+            .commit()
+            .unwrap();
+        let branch = wt.branch();
+        assert_eq!(full_branch_url(&branch).unwrap(), branch.get_user_url());
     }
 }
