@@ -83,6 +83,10 @@ impl DebBuildConfig {
     pub fn upstream_branch(&self) -> Result<Option<String>, Error> {
         Python::attach(|py| Ok(self.0.getattr(py, "upstream_branch")?.extract(py)?))
     }
+
+    pub(crate) fn as_pyobject(&self) -> &Py<PyAny> {
+        &self.0
+    }
 }
 
 /// Guess the build type from the contents of a tree.
