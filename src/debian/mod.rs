@@ -15,6 +15,8 @@ pub mod error;
 pub mod import_dsc;
 /// Module for merging upstream changes into Debian packages.
 pub mod merge_upstream;
+/// Module for refreshing quilt patches after an upstream update.
+pub mod quilt_refresh;
 /// Module for releasing Debian packages.
 pub mod release;
 /// Module for updating packaging to match upstream changes.
@@ -360,11 +362,18 @@ pub(crate) mod tests {
     /// Set up a test environment with a new working tree, or return `None`
     /// if the brz-debian plugin is not installed and the test should be skipped.
     pub(crate) fn setup() -> Option<(crate::testing::TestEnv, GenericWorkingTree)> {
+        setup_format("2a")
+    }
+
+    /// Like `setup`, but for a working tree in the given format.
+    pub(crate) fn setup_format(
+        format: &str,
+    ) -> Option<(crate::testing::TestEnv, GenericWorkingTree)> {
         let env = crate::testing::TestEnv::new();
         if Python::attach(|py| py.import("breezy.plugins.debian").is_err()) {
             return None;
         }
-        let wt = create_standalone_workingtree(&env.working_dir, "2a").unwrap();
+        let wt = create_standalone_workingtree(&env.working_dir, format).unwrap();
         Some((env, wt))
     }
 
@@ -432,7 +441,9 @@ pub(crate) mod tests {
     #[test]
     #[serial_test::serial]
     fn test_full_branch_url() {
-        let Some((_env, wt)) = setup() else { return };
+        let Some((_env, wt)) = setup_format("git") else {
+            return;
+        };
         wt.build_commit()
             .message("one")
             .allow_pointless(true)

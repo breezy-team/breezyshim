@@ -23,7 +23,7 @@ pub fn update_packaging(
     committer: Option<&str>,
 ) -> Result<Vec<String>, Error> {
     Python::attach(|py| {
-        let m = py.import("breezy.plugins.debian.update_packaging").unwrap();
+        let m = py.import("breezy.plugins.debian.update_packaging")?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("subpath", subpath.to_string_lossy())?;
         kwargs.set_item("committer", committer)?;

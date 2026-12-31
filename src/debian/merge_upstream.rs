@@ -1,16 +1,160 @@
 use crate::branch::PyBranch;
 use crate::debian::error::Error;
-use crate::debian::upstream::PyUpstreamSource;
+use crate::debian::upstream::{PristineTarSource, PyUpstreamSource};
 use crate::debian::TarballKind;
-use crate::tree::PyTree;
+use crate::error::Error as BrzError;
+use crate::tree::{Conflict, PyTree};
 use crate::workingtree::PyWorkingTree;
 use crate::RevisionId;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// An upstream version to import, with the tarballs for it.
+#[derive(Default)]
+pub struct UpstreamImport<'a> {
+    /// Paths of the tarballs.
+    pub tarball_filenames: &'a [&'a Path],
+    /// Name of the source package.
+    pub package: &'a str,
+    /// Upstream version to import.
+    pub version: &'a str,
+    /// Upstream version currently in the tree.
+    pub current_version: Option<&'a str>,
+    /// Upstream branch to merge from.
+    pub upstream_branch: Option<&'a dyn PyBranch>,
+    /// Upstream revisions for the version.
+    pub upstream_revisions: Option<&'a HashMap<TarballKind, (RevisionId, PathBuf)>>,
+    /// Merge type to use.
+    pub merge_type: Option<&'a str>,
+    /// Whether to merge even if the upstream branch has already been merged.
+    pub force: bool,
+    /// Whether to create a pristine-tar branch if there is none.
+    pub force_pristine_tar: bool,
+    /// Committer identity to use.
+    pub committer: Option<&'a str>,
+    /// Patterns for files to leave out.
+    pub files_excluded: Option<&'a [&'a Path]>,
+}
+
+/// An imported upstream component: (component, tag, revid, pristine_tar_imported, subpath)
+pub type ImportedRevision = (TarballKind, String, RevisionId, Option<bool>, PathBuf);
+
+impl UpstreamImport<'_> {
+    fn to_kwargs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        fn to_strings(paths: &[&Path]) -> Vec<String> {
+            paths
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect()
+        }
+
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("tarball_filenames", to_strings(self.tarball_filenames))?;
+        kwargs.set_item("package", self.package)?;
+        kwargs.set_item("version", self.version)?;
+        kwargs.set_item("current_version", self.current_version)?;
+        kwargs.set_item(
+            "upstream_branch",
+            self.upstream_branch.map(|b| b.to_object(py)),
+        )?;
+        let upstream_revisions = self.upstream_revisions.map(|revisions| {
+            revisions
+                .iter()
+                .map(|(k, (r, p))| (k.clone(), (r.clone(), p.to_string_lossy().to_string())))
+                .collect::<HashMap<_, _>>()
+        });
+        kwargs.set_item("upstream_revisions", upstream_revisions)?;
+        kwargs.set_item("merge_type", self.merge_type)?;
+        kwargs.set_item("force", self.force)?;
+        kwargs.set_item("force_pristine_tar", self.force_pristine_tar)?;
+        kwargs.set_item("committer", self.committer)?;
+        kwargs.set_item("files_excluded", self.files_excluded.map(to_strings))?;
+        Ok(kwargs)
+    }
+
+    /// Import the tarballs, without merging them into the packaging branch.
+    pub fn import(
+        &self,
+        tree: &dyn PyWorkingTree,
+        subpath: &Path,
+    ) -> Result<Vec<ImportedRevision>, Error> {
+        Python::attach(|py| {
+            let m = py.import("breezy.plugins.debian.merge_upstream")?;
+            let kwargs = self.to_kwargs(py)?;
+            kwargs.set_item("tree", tree.to_object(py))?;
+            kwargs.set_item("subpath", subpath.to_string_lossy().to_string())?;
+            Ok(m.call_method("do_import", (), Some(&kwargs))?.extract()?)
+        })
+    }
+
+    /// Import the tarballs and merge them into the packaging branch.
+    ///
+    /// The merge is left uncommitted in the working tree.
+    ///
+    /// # Returns
+    /// The conflicts from the merge, and the imported revisions
+    pub fn merge(
+        &self,
+        tree: &dyn PyWorkingTree,
+    ) -> Result<(Vec<Conflict>, Vec<ImportedRevision>), Error> {
+        Python::attach(|py| {
+            let m = py.import("breezy.plugins.debian.merge_upstream")?;
+            let kwargs = self.to_kwargs(py)?;
+            kwargs.set_item("tree", tree.to_object(py))?;
+            Ok(m.call_method("do_merge", (), Some(&kwargs))?.extract()?)
+        })
+    }
+}
+
+/// Merge an upstream version that has already been imported.
+///
+/// The merge is left uncommitted in the working tree.
+///
+/// # Arguments
+/// * `tree` - Working tree to merge into
+/// * `upstream_source` - Source with the imported upstream version
+/// * `revision` - Imported revision to merge, or `None` for the last one
+///
+/// # Returns
+/// The conflicts from the merge
+pub fn merge_imported_upstream(
+    tree: &dyn PyWorkingTree,
+    upstream_source: &PristineTarSource,
+    revision: Option<&RevisionId>,
+) -> Result<Vec<Conflict>, Error> {
+    let merge_from = |branch: Py<PyAny>| {
+        Python::attach(|py| -> Result<Vec<Conflict>, Error> {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("to_revision", revision.cloned())?;
+            let conflicts = tree.to_object(py).call_method(
+                py,
+                "merge_from_branch",
+                (branch,),
+                Some(&kwargs),
+            )?;
+            // Older versions of Breezy return the number of conflicts
+            if conflicts.bind(py).is_instance_of::<PyList>() {
+                Ok(conflicts.extract(py)?)
+            } else {
+                Ok(tree.conflicts()?)
+            }
+        })
+    };
+    match merge_from(Python::attach(|py| upstream_source.branch().to_object(py))) {
+        // It may be in the history of the packaging branch, without there
+        // being a usable upstream branch.
+        Err(Error::BrzError(BrzError::NoCommits)) => {
+            merge_from(Python::attach(|py| tree.branch().to_object(py)))
+        }
+        result => result,
+    }
+}
+
 /// Import new tarballs.
+///
+/// See [`UpstreamImport::import`] for importing without an upstream branch.
 ///
 /// # Arguments
 /// * `tree` - Working tree to operate in
@@ -19,7 +163,7 @@ use std::path::{Path, PathBuf};
 /// * `package` - Package name
 /// * `version` - New upstream version to merge
 /// * `current_version` - Current upstream version in tree
-/// * `upstream_branch` - Optional upstream branch to merge from
+/// * `upstream_branch` - Upstream branch to merge from
 /// * `upstream_revisions` - Dictionary mapping versions to upstream revisions
 /// * `merge_type` - Merge type
 /// * `committer` - Committer string to use
@@ -42,35 +186,20 @@ pub fn do_import(
     committer: Option<&str>,
     files_excluded: Option<&[&Path]>,
 ) -> Result<Vec<(TarballKind, String, RevisionId, Option<bool>, PathBuf)>, Error> {
-    Python::attach(|py| {
-        let m = PyModule::import(py, "breezy.plugins.debian.merge_upstream").unwrap();
-        let do_import = m.getattr("do_import").unwrap();
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("tree", tree.to_object(py))?;
-        kwargs.set_item("subpath", subpath.to_string_lossy().to_string())?;
-        let tarball_filenames: Vec<String> = tarball_filenames
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        kwargs.set_item("tarball_filenames", tarball_filenames)?;
-        kwargs.set_item("package", package)?;
-        kwargs.set_item("version", version)?;
-        kwargs.set_item("current_version", current_version)?;
-        kwargs.set_item("upstream_branch", upstream_branch.to_object(py))?;
-        let upstream_revisions: HashMap<TarballKind, (RevisionId, String)> = upstream_revisions
-            .into_iter()
-            .map(|(k, (r, p))| (k, (r, p.to_string_lossy().to_string())))
-            .collect();
-        kwargs.set_item("upstream_revisions", upstream_revisions)?;
-        kwargs.set_item("merge_type", merge_type)?;
-        kwargs.set_item("force", force)?;
-        kwargs.set_item("force_pristine_tar", force_pristine_tar)?;
-        kwargs.set_item("committer", committer)?;
-        let files_excluded: Option<Vec<String>> =
-            files_excluded.map(|fs| fs.iter().map(|p| p.to_string_lossy().to_string()).collect());
-        kwargs.set_item("files_excluded", files_excluded)?;
-        Ok(do_import.call((), Some(&kwargs))?.extract()?)
-    })
+    UpstreamImport {
+        tarball_filenames,
+        package,
+        version,
+        current_version,
+        upstream_branch: Some(upstream_branch),
+        upstream_revisions: Some(&upstream_revisions),
+        merge_type,
+        force,
+        force_pristine_tar,
+        committer,
+        files_excluded,
+    }
+    .import(tree, subpath)
 }
 
 /// Find tarballs for a specific package and version.
@@ -126,4 +255,123 @@ pub fn get_existing_imported_upstream_revids<T: PyUpstreamSource>(
             .call1((upstream_source.as_pyobject(), package, new_upstream_version))?
             .extract()?)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::branch::Branch;
+    use crate::debian::tests::{setup_format, CHANGELOG};
+    use crate::debian::upstream::get_pristine_tar_source;
+    use crate::tree::MutableTree;
+    use crate::workingtree::{GenericWorkingTree, WorkingTree};
+
+    fn make_tarball(directory: &Path, version: &str, contents: &str) -> PathBuf {
+        let name = format!("foo-{}", version);
+        std::fs::create_dir(directory.join(&name)).unwrap();
+        std::fs::write(directory.join(&name).join("README"), contents).unwrap();
+        let path = directory.join(format!("foo_{}.orig.tar.gz", version));
+        let status = std::process::Command::new("tar")
+            .arg("czf")
+            .arg(&path)
+            .arg("-C")
+            .arg(directory)
+            .arg(&name)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
+    fn add_packaging(basedir: &Path, wt: &GenericWorkingTree) {
+        std::fs::create_dir(basedir.join("debian")).unwrap();
+        std::fs::write(
+            basedir.join("debian/changelog"),
+            CHANGELOG.replace("1.0", "1.0-1"),
+        )
+        .unwrap();
+        wt.add(&[Path::new("debian"), Path::new("debian/changelog")])
+            .unwrap();
+        wt.build_commit().message("Add packaging").commit().unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_merge() {
+        let Some((env, wt)) = setup_format("git") else {
+            return;
+        };
+        let old = make_tarball(env.temp_dir.path(), "1.0", "one\n");
+        let new = make_tarball(env.temp_dir.path(), "1.1", "two\n");
+        let newest = make_tarball(env.temp_dir.path(), "1.2", "three\n");
+        let import = |tarball: &Path, version: &str, current_version: Option<&str>| {
+            UpstreamImport {
+                tarball_filenames: &[tarball],
+                package: "foo",
+                version,
+                current_version,
+                ..Default::default()
+            }
+            .merge(&wt)
+        };
+
+        let (conflicts, imported) = import(&old, "1.0", None).unwrap();
+        assert!(conflicts.is_empty());
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].0, TarballKind::Orig);
+        add_packaging(&env.working_dir, &wt);
+
+        let (conflicts, imported) = import(&new, "1.1", Some("1.0")).unwrap();
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(env.working_dir.join("README")).unwrap(),
+            "two\n"
+        );
+        wt.build_commit().message("Merge 1.1").commit().unwrap();
+        assert!(matches!(
+            import(&new, "1.1", Some("1.0")),
+            Err(Error::UpstreamAlreadyImported(version)) if version == "1.1"
+        ));
+
+        let source = get_pristine_tar_source(&wt, &wt.branch()).unwrap();
+        assert_eq!(source.branch().last_revision(), imported[0].2);
+        assert!(matches!(
+            merge_imported_upstream(&wt, &source, Some(&imported[0].2)),
+            Err(Error::BrzError(BrzError::PointlessMerge))
+        ));
+
+        std::fs::write(env.working_dir.join("README"), "local\n").unwrap();
+        assert!(matches!(
+            import(&newest, "1.2", Some("1.1")),
+            Err(Error::BrzError(BrzError::UncommittedChanges(_)))
+        ));
+        wt.build_commit().message("Local change").commit().unwrap();
+        let conflicts = merge_imported_upstream(&wt, &source, None).unwrap();
+        assert_eq!(
+            conflicts
+                .iter()
+                .map(|c| (c.path.as_path(), c.conflict_type.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Path::new("README"), "text conflict")]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_import_without_upstream_branch() {
+        let Some((env, wt)) = setup_format("git") else {
+            return;
+        };
+        let tarball = make_tarball(env.temp_dir.path(), "1.0", "one\n");
+        let imported = UpstreamImport {
+            tarball_filenames: &[&tarball],
+            package: "foo",
+            version: "1.0",
+            ..Default::default()
+        }
+        .import(&wt, Path::new(""))
+        .unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(!env.working_dir.join("README").exists());
+    }
 }
