@@ -201,6 +201,10 @@ import_exception!(breezy.controldir, BranchReferenceLoop);
 import_exception!(breezy.errors, ConflictsInTree);
 import_exception!(breezy.errors, NoRoundtrippingSupport);
 import_exception!(breezy.inter, NoCompatibleInter);
+import_exception!(breezy.errors, UncommittedChanges);
+import_exception!(breezy.errors, NoCommits);
+import_exception!(breezy.errors, InvalidNormalization);
+import_exception!(breezy.workingtree, PointlessMerge);
 
 lazy_static::lazy_static! {
     /// Static reference to the BreezyConnectionError class, if it exists.
@@ -376,6 +380,14 @@ pub enum Error {
     ReadOnly,
     /// An object that needs to be locked is not locked.
     ObjectNotLocked(String),
+    /// The working tree at the given location has uncommitted changes.
+    UncommittedChanges(String),
+    /// The branch has no commits.
+    NoCommits,
+    /// The path is not unicode normalized.
+    InvalidNormalization(std::path::PathBuf),
+    /// There is nothing to merge.
+    PointlessMerge,
 }
 
 impl From<url::ParseError> for Error {
@@ -532,6 +544,14 @@ impl std::fmt::Display for Error {
             Self::BranchReferenceLoop => write!(f, "Branch reference loop"),
             Self::NoRoundtrippingSupport => write!(f, "No roundtripping support"),
             Self::NoCompatibleInter => write!(f, "No compatible inter"),
+            Self::UncommittedChanges(location) => {
+                write!(f, "Working tree \"{}\" has uncommitted changes", location)
+            }
+            Self::NoCommits => write!(f, "Branch has no commits"),
+            Self::InvalidNormalization(p) => {
+                write!(f, "Path \"{}\" is not unicode normalized", p.display())
+            }
+            Self::PointlessMerge => write!(f, "Nothing to merge"),
             Self::ReadOnly => write!(f, "Read-only"),
             Self::ObjectNotLocked(msg) => write!(f, "Object not locked: {}", msg),
             Self::RedirectRequested {
@@ -910,6 +930,14 @@ impl From<PyErr> for Error {
                 Error::NoRoundtrippingSupport
             } else if err.is_instance_of::<NoCompatibleInter>(py) {
                 Error::NoCompatibleInter
+            } else if err.is_instance_of::<UncommittedChanges>(py) {
+                Error::UncommittedChanges(value.getattr("display_url").unwrap().extract().unwrap())
+            } else if err.is_instance_of::<NoCommits>(py) {
+                Error::NoCommits
+            } else if err.is_instance_of::<InvalidNormalization>(py) {
+                Error::InvalidNormalization(value.getattr("path").unwrap().extract().unwrap())
+            } else if err.is_instance_of::<PointlessMerge>(py) {
+                Error::PointlessMerge
             // Intentionally sorted below the more specific errors
             } else if InvalidHttpResponse::matches(&err, py) {
                 let headers_obj = value.getattr("headers").unwrap();
@@ -1081,6 +1109,13 @@ impl From<Error> for PyErr {
             Error::NoCompatibleInter => {
                 Python::attach(|py| NoCompatibleInter::new_err((py.None(), py.None())))
             }
+            // The exception takes a tree, but uses the string form of anything without a user_url
+            Error::UncommittedChanges(location) => UncommittedChanges::new_err((location,)),
+            Error::NoCommits => Python::attach(|py| NoCommits::new_err((py.None(),))),
+            Error::InvalidNormalization(p) => {
+                InvalidNormalization::new_err((p.to_string_lossy().to_string(),))
+            }
+            Error::PointlessMerge => PointlessMerge::new_err(()),
         }
     }
 }
@@ -1413,6 +1448,21 @@ fn test_error_divergedbranches() {
     Python::attach(|py| {
         assert!(p.is_instance_of::<DivergedBranches>(py), "{}", p);
     });
+}
+
+#[test]
+fn test_merge_errors_roundtrip() {
+    let roundtrip = |e: Error| Error::from(PyErr::from(e)).to_string();
+    assert_eq!(
+        roundtrip(Error::UncommittedChanges("/tmp/foo".to_string())),
+        "Working tree \"/tmp/foo\" has uncommitted changes"
+    );
+    assert_eq!(roundtrip(Error::NoCommits), "Branch has no commits");
+    assert_eq!(
+        roundtrip(Error::InvalidNormalization(std::path::PathBuf::from("foo"))),
+        "Path \"foo\" is not unicode normalized"
+    );
+    assert_eq!(roundtrip(Error::PointlessMerge), "Nothing to merge");
 }
 
 #[test]
