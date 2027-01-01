@@ -1,4 +1,4 @@
-use crate::branch::PyBranch;
+use crate::branch::{GenericBranch, PyBranch};
 use crate::controldir::PyControlDir;
 use crate::debian::config::DebBuildConfig;
 use crate::debian::error::Error;
@@ -672,6 +672,18 @@ impl std::fmt::Debug for PristineTarSource {
 }
 
 impl PristineTarSource {
+    /// Get the branch that the upstream versions are imported on.
+    pub fn branch(&self) -> GenericBranch {
+        Python::attach(|py| self.branch_py(py))
+            .expect("PristineTarSource has a branch attribute")
+            .into()
+    }
+
+    /// Like [`branch`](Self::branch), but for use when the GIL is already held.
+    pub(crate) fn branch_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.0.getattr(py, "branch")
+    }
+
     /// Check whether this upstream source contains a particular package.
     ///
     /// # Arguments
