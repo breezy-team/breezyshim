@@ -4,6 +4,7 @@
 //!
 //! It mostly wraps the `breezy.plugins.debian` module from the Breezy VCS.
 pub mod apt;
+pub mod config;
 /// Module for working with Debian commit messages and tagging.
 pub mod debcommit;
 /// Module for working with Debian directory structures.
