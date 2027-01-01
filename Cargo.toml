@@ -34,6 +34,7 @@ dirty-tracker = { version = "0.3", optional = true }
 debian-changelog = { version = ">=0.2.3,<0.3", optional = true }
 difflib = { version = "0.4.0", optional = true }
 percent-encoding = "2.3.1"
+serde_json = { version = "1", optional = true }
 sqlx = { version = ">=0.8,<0.10", optional = true }
 launchpadlib = { version = ">=0.4.5,<0.6", optional = true, default-features = false }
 
@@ -45,6 +46,7 @@ debian = [
 	"dep:debian-changelog",
 	"dep:difflib",
 	"dep:deb822-lossless",
+	"dep:serde_json",
 ]
 dirty-tracker = ["dep:dirty-tracker"]
 auto-initialize = ["dep:ctor"]

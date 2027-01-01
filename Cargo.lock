@@ -122,6 +122,7 @@ dependencies = [
  "pyo3-filelike",
  "regex",
  "serde",
+ "serde_json",
  "serial_test",
  "sqlx",
  "tempfile",
