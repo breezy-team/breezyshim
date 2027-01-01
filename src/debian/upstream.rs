@@ -1,9 +1,11 @@
 use crate::branch::PyBranch;
 use crate::controldir::PyControlDir;
+use crate::debian::config::DebBuildConfig;
 use crate::debian::error::Error;
 use crate::debian::TarballKind;
 use crate::debian::VersionKind;
 use crate::tree::PyTree;
+use crate::workingtree::PyWorkingTree;
 use crate::RevisionId;
 use debversion::Version;
 use pyo3::prelude::*;
@@ -318,13 +320,13 @@ impl PyUpstreamSource for UpstreamBranchSource {
 }
 
 impl std::fmt::Debug for UpstreamBranchSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UpstreamBranchSource").finish()
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        Python::attach(|py| write!(f, "{:?}", self.0.bind(py)))
     }
 }
 
 type CreateDistFn =
-    dyn Fn(&dyn PyTree, &str, &str, &Path, &Path) -> Result<OsString, Error> + Send + Sync;
+    dyn Fn(&dyn PyTree, &str, &str, &Path, &Path) -> Result<Option<OsString>, Error> + Send + Sync;
 
 /// Python callable that forwards `create_dist` calls to a Rust function.
 #[pyclass]
@@ -340,7 +342,7 @@ impl PyCreateDist {
         version: &str,
         target_dir: PathBuf,
         subpath: Option<PathBuf>,
-    ) -> PyResult<String> {
+    ) -> PyResult<Option<String>> {
         (self.0)(
             &crate::tree::RevisionTree(tree),
             package,
@@ -348,12 +350,142 @@ impl PyCreateDist {
             &target_dir,
             &subpath.unwrap_or_default(),
         )
-        .map(|x| x.to_string_lossy().into_owned())
+        .map(|x| x.map(|x| x.to_string_lossy().into_owned()))
         .map_err(|e| e.into())
     }
 }
 
+/// Options for creating an [`UpstreamBranchSource`].
+pub struct UpstreamBranchSourceBuilder {
+    branch: Py<PyAny>,
+    version_kind: VersionKind,
+    config: Option<Py<PyAny>>,
+    local_dir: Option<Py<PyAny>>,
+    create_dist: Option<PyCreateDist>,
+    subpath: Option<PathBuf>,
+}
+
+impl UpstreamBranchSourceBuilder {
+    /// Set the kind of version to look for.
+    pub fn version_kind(mut self, version_kind: VersionKind) -> Self {
+        self.version_kind = version_kind;
+        self
+    }
+
+    /// Set the packaging configuration, which can say how to find the revision for a version.
+    pub fn config(mut self, config: &DebBuildConfig) -> Self {
+        self.config = Some(Python::attach(|py| config.as_pyobject().clone_ref(py)));
+        self
+    }
+
+    /// Set the local control directory to fetch into if the branch doesn't support random access.
+    pub fn local_dir(mut self, local_dir: &dyn PyControlDir) -> Self {
+        self.local_dir = Some(Python::attach(|py| local_dir.to_object(py)));
+        self
+    }
+
+    /// Like `local_dir`, but with the control directory of a working tree.
+    pub fn local_tree(mut self, tree: &dyn PyWorkingTree) -> Result<Self, Error> {
+        self.local_dir = Some(Python::attach(|py| {
+            tree.to_object(py).getattr(py, "controldir")
+        })?);
+        Ok(self)
+    }
+
+    /// Set the function to create a tarball with.
+    ///
+    /// It is called with the upstream tree, the package name, the version, the
+    /// directory to store the tarball in and the subpath in the tree. It
+    /// returns the name of the tarball, or `None` to just export the tree.
+    pub fn create_dist(
+        mut self,
+        create_dist: impl Fn(&dyn PyTree, &str, &str, &Path, &Path) -> Result<Option<OsString>, Error>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.create_dist = Some(PyCreateDist(Box::new(create_dist)));
+        self
+    }
+
+    /// Set the path in the upstream branch that contains the package.
+    pub fn subpath(mut self, subpath: &Path) -> Self {
+        self.subpath = Some(subpath.to_path_buf());
+        self
+    }
+
+    /// Create the source.
+    pub fn build(self) -> Result<UpstreamBranchSource, Error> {
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("version_kind", self.version_kind)?;
+            kwargs.set_item("config", self.config)?;
+            kwargs.set_item("local_dir", self.local_dir)?;
+            if let Some(create_dist) = self.create_dist {
+                kwargs.set_item("create_dist", create_dist)?;
+            }
+            if let Some(subpath) = self.subpath {
+                kwargs.set_item("subpath", subpath.to_string_lossy())?;
+            }
+            let m = py.import("breezy.plugins.debian.upstream.branch")?;
+            Ok(UpstreamBranchSource(
+                m.getattr("UpstreamBranchSource")?
+                    .call_method("from_branch", (self.branch,), Some(&kwargs))?
+                    .into(),
+            ))
+        })
+    }
+}
+
 impl UpstreamBranchSource {
+    /// Start creating an upstream branch source for a branch.
+    pub fn builder(upstream_branch: &dyn PyBranch) -> UpstreamBranchSourceBuilder {
+        UpstreamBranchSourceBuilder {
+            branch: Python::attach(|py| upstream_branch.to_object(py)),
+            version_kind: VersionKind::default(),
+            config: None,
+            local_dir: None,
+            create_dist: None,
+            subpath: None,
+        }
+    }
+
+    /// Fetch the tarballs for a version from known upstream revisions.
+    ///
+    /// # Arguments
+    /// * `package` - Name of the package
+    /// * `version` - Version string of the version to fetch
+    /// * `target_dir` - Directory in which to store the tarball
+    /// * `revisions` - Upstream revisions, as returned by `version_as_revisions`
+    ///
+    /// # Returns
+    /// Paths of the fetched tarballs
+    pub fn fetch_tarballs_from_revisions(
+        &self,
+        package: Option<&str>,
+        version: &str,
+        target_dir: &Path,
+        revisions: &HashMap<TarballKind, (RevisionId, PathBuf)>,
+    ) -> Result<Vec<PathBuf>, Error> {
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            let revisions = revisions
+                .iter()
+                .map(|(k, (r, p))| (k.clone(), (r.clone(), p.to_string_lossy().to_string())))
+                .collect::<HashMap<_, _>>();
+            kwargs.set_item("revisions", revisions)?;
+            Ok(self
+                .as_pyobject()
+                .call_method(
+                    py,
+                    "fetch_tarballs",
+                    (package, version, target_dir),
+                    Some(&kwargs),
+                )?
+                .extract(py)?)
+        })
+    }
+
     /// Get the upstream branch associated with this source.
     ///
     /// # Returns
@@ -429,21 +561,15 @@ impl UpstreamBranchSource {
                 + 'static,
         >,
     ) -> Result<Self, Error> {
-        Python::attach(|py| {
-            let m = py.import("breezy.plugins.debian.upstream.branch").unwrap();
-            let cls = m.getattr("UpstreamBranchSource").unwrap();
-            let upstream_branch = upstream_branch.to_object(py);
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("version_kind", version_kind.unwrap_or_default())?;
-            kwargs.set_item("local_dir", local_dir.to_object(py))?;
-            if let Some(create_dist) = create_dist {
-                kwargs.set_item("create_dist", PyCreateDist(Box::new(create_dist)))?;
-            }
-            Ok(UpstreamBranchSource(
-                cls.call_method("from_branch", (upstream_branch,), Some(&kwargs))?
-                    .into(),
-            ))
-        })
+        let mut builder = Self::builder(upstream_branch)
+            .version_kind(version_kind.unwrap_or_default())
+            .local_dir(local_dir);
+        if let Some(create_dist) = create_dist {
+            builder = builder.create_dist(move |tree, package, version, target_dir, subpath| {
+                create_dist(tree, package, version, target_dir, subpath).map(Some)
+            });
+        }
+        builder.build()
     }
 }
 
@@ -900,6 +1026,36 @@ mod tests {
         assert_eq!(name, "foo-1.0.tar.gz");
         assert_eq!(paths, vec![target.path().join("foo_1.0.orig.tar.gz")]);
         assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "tarball");
+        std::mem::drop(env);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_builder_without_dist() {
+        let Some((env, wt)) = setup() else { return };
+        std::fs::write(env.working_dir.join("README"), "content").unwrap();
+        wt.add(&[Path::new("README")]).unwrap();
+        commit_with_tag(&wt, "1.0");
+        let config = DebBuildConfig::from_tree(&wt, Path::new("")).unwrap();
+        let source = UpstreamBranchSource::builder(&wt.branch())
+            .version_kind(VersionKind::Release)
+            .config(&config)
+            .local_tree(&wt)
+            .unwrap()
+            .create_dist(|_tree, _package, _version, _target_dir, _subpath| Ok(None))
+            .build()
+            .unwrap();
+
+        let revisions = source
+            .version_as_revisions(Some("foo"), "1.0", None)
+            .unwrap();
+        // Without a tarball from the dist function, the tree is exported.
+        let target = tempfile::tempdir().unwrap();
+        let paths = source
+            .fetch_tarballs_from_revisions(Some("foo"), "1.0", target.path(), &revisions)
+            .unwrap();
+        assert_eq!(paths, vec![target.path().join("foo_1.0.orig.tar.gz")]);
+        assert!(paths[0].exists());
         std::mem::drop(env);
     }
 }
