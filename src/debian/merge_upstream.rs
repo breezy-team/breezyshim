@@ -124,6 +124,42 @@ impl<'a> UpstreamImport<'a> {
     }
 }
 
+/// Import new tarballs, without merging them into the packaging branch.
+///
+/// See the fields of [`UpstreamImport`] for the meaning of the arguments.
+#[deprecated(since = "0.8.4", note = "Use `UpstreamImport::import` instead")]
+#[allow(clippy::too_many_arguments)]
+pub fn do_import(
+    tree: &dyn PyWorkingTree,
+    subpath: &Path,
+    tarball_filenames: &[&Path],
+    package: &str,
+    version: &str,
+    current_version: Option<&str>,
+    upstream_branch: &dyn PyBranch,
+    upstream_revisions: HashMap<TarballKind, (RevisionId, PathBuf)>,
+    merge_type: Option<&str>,
+    force: bool,
+    force_pristine_tar: bool,
+    committer: Option<&str>,
+    files_excluded: Option<&[&Path]>,
+) -> Result<Vec<ImportedRevision>, Error> {
+    UpstreamImport {
+        tarball_filenames,
+        package,
+        version,
+        current_version,
+        upstream_branch: Some(upstream_branch),
+        upstream_revisions: Some(&upstream_revisions),
+        merge_type,
+        force,
+        force_pristine_tar,
+        committer,
+        files_excluded,
+    }
+    .import(tree, subpath)
+}
+
 /// Merge an upstream version that has already been imported.
 ///
 /// The merge is left uncommitted in the working tree.
@@ -385,6 +421,38 @@ mod tests {
             .import(&wt, Path::new(""))
             .unwrap();
         assert_eq!(imported.len(), 1);
+        assert!(!env.working_dir.join("README").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[allow(deprecated)]
+    fn test_do_import() {
+        let Some((env, wt)) = setup_format("git") else {
+            return;
+        };
+        add_packaging(&env.working_dir, &wt);
+        let branch = wt.branch();
+        let revid = branch.last_revision();
+        let tarball = make_tarball(env.temp_dir.path(), "1.0", "one\n");
+        let imported = do_import(
+            &wt,
+            Path::new(""),
+            &[&tarball],
+            "foo",
+            "1.0",
+            None,
+            &branch,
+            HashMap::from([(TarballKind::Orig, (revid, PathBuf::new()))]),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].0, TarballKind::Orig);
         assert!(!env.working_dir.join("README").exists());
     }
 }
