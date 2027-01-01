@@ -15,6 +15,8 @@ pub mod error;
 pub mod import_dsc;
 /// Module for merging upstream changes into Debian packages.
 pub mod merge_upstream;
+/// Module for refreshing quilt patches in Debian packages.
+pub mod quilt_refresh;
 /// Module for releasing Debian packages.
 pub mod release;
 /// Module for updating packaging to match upstream changes.
