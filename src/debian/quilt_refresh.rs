@@ -48,6 +48,15 @@ mod tests {
         if Python::attach(|py| py.import("breezy.plugins.debian.quilt_refresh").is_err()) {
             return;
         }
+        if Python::attach(|py| {
+            py.import("shutil")
+                .unwrap()
+                .call_method1("which", ("quilt",))
+                .unwrap()
+                .is_none()
+        }) {
+            return;
+        }
         let write = |path: &str, contents: &str| {
             std::fs::write(env.working_dir.join(path), contents).unwrap()
         };
